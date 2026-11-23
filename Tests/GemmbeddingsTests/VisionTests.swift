@@ -37,9 +37,11 @@ actor VisionShared {
     func full() async throws -> Embedder {
         if let embedder { return embedder }
         try await ModelStore.install(.vision, from: modelDirectory!)
+        try await ModelStore.install(.audio, from: modelDirectory!)
         let loaded = try await Embedder.load(from: modelDirectory!, dimensions: .d768)
         try await loaded.load(.documents)
         try await loaded.load(.images)
+        try await loaded.load(.audio)
         embedder = loaded
         return loaded
     }

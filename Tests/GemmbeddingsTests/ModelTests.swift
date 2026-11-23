@@ -49,7 +49,7 @@ actor Shared {
 @Suite(.enabled(if: modelDirectory != nil, "set GEMMBEDDINGS_MODEL_DIR"), .serialized)
 struct ModelTests {
     @Test func tokenizerMatchesReference() throws {
-        let tokenizer = try GemmaTokenizer(tokenizerJsonURL: modelDirectory!.appendingPathComponent("tokenizer.json"))
+        let tokenizer = try GemmaTokenizer(url: modelDirectory!.appendingPathComponent(ModelStore.tokenizerFile))
         for fixture in try loadFixtures() {
             let ids = tokenizer.encode(fixture.prompt.apply(to: fixture.text), maxLength: .max)
             #expect(ids == fixture.ids, "\(fixture.text.prefix(40))")
@@ -115,6 +115,8 @@ struct ModelTests {
     @Test func installVerifiesTheFolder() async throws {
         try await ModelStore.install(from: modelDirectory!)
         #expect(ModelStore.isInstalled(in: modelDirectory!))
+        let package = modelDirectory!.appendingPathComponent("GemmbeddingsText.mlpackage")
+        #expect(!FileManager.default.fileExists(atPath: package.path))
     }
 
     @Test func loadsOnlyWhatTheAppAsksFor() async throws {
@@ -214,6 +216,8 @@ struct DownloadTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         try await ModelStore.download(from: downloadURL!, to: directory)
         #expect(ModelStore.isInstalled(in: directory))
+        #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("GemmbeddingsText.mlpackage").path))
+        try await ModelStore.download(from: downloadURL!, to: directory)
 
         let embedder = try await Embedder.load(from: directory, dimensions: .d768)
         try await embedder.load()

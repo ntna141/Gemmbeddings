@@ -46,6 +46,14 @@ public struct Input: Sendable {
     public static func pdfPage(_ url: URL, page: Int, detail: ImageDetail = .auto) -> Input {
         Input([.pdfPage(url, page: page)], detail: detail)
     }
+
+    public static func audio(_ url: URL) -> Input {
+        Input([.audioFile(url)])
+    }
+
+    public static func audio(samples: [Float], sampleRate: Double) -> Input {
+        Input([.audio(samples, sampleRate: sampleRate)])
+    }
 }
 
 public struct Embedding: Sendable {
@@ -80,6 +88,17 @@ public struct Embeddings: AsyncSequence, Sendable {
 enum Element: Sendable {
     case text(String)
     case image(ImageInput)
+    case audio(AudioInput)
+}
+
+enum Media: Sendable {
+    case image(ImageInput)
+    case audio(AudioInput)
+}
+
+enum Prepared: @unchecked Sendable {
+    case vision(VisionInputs)
+    case audio(AudioInputs)
 }
 
 struct Item: Sendable {
@@ -97,6 +116,8 @@ struct Item: Sendable {
             case .image(let image): .image(.image(image))
             case .imageFile(let url): .image(.file(url))
             case .pdfPage(let url, let index): .image(.pdfPage(url, index: index, pixels: pixels))
+            case .audio(let samples, let rate): .audio(.samples(samples, sampleRate: rate))
+            case .audioFile(let url): .audio(.file(url))
             }
         }
         prompt = input.prompt
@@ -104,8 +125,14 @@ struct Item: Sendable {
         truncation = input.truncation
     }
 
-    var images: [ImageInput] {
-        elements.compactMap { if case .image(let source) = $0 { source } else { nil } }
+    var media: [Media] {
+        elements.compactMap { element in
+            switch element {
+            case .text: nil
+            case .image(let source): .image(source)
+            case .audio(let source): .audio(source)
+            }
+        }
     }
 }
 
@@ -115,9 +142,9 @@ private struct Cost: Sendable {
 }
 
 private enum Event: Sendable {
-    case prepared(item: Int, image: Int, VisionInputs, Cost)
+    case prepared(item: Int, media: Int, Prepared, Cost)
     case prepareFailed(item: Int, any Error, Cost)
-    case vision(item: Int, image: Int, SoftTokens, Cost)
+    case encoded(item: Int, media: Int, SoftTokens, Cost, audio: Bool)
     case text([(item: Int, vector: [Float])])
 }
 
@@ -165,19 +192,22 @@ extension Embedder {
 
     @concurrent func run(_ items: [Item], emit: @escaping @Sendable (Embedding) -> Void) async throws {
         guard !items.isEmpty else { return }
-        let needsVision = items.contains { !$0.images.isEmpty }
+        let needsVision = items.contains { $0.media.contains { if case .image = $0 { true } else { false } } }
+        let needsAudio = items.contains { $0.media.contains { if case .audio = $0 { true } else { false } } }
         let assets = needsVision ? try await visionAssets() : nil
         let visionModel = needsVision ? LoadedModel(model: try await model(Self.visionModel)) : nil
+        let audio = needsAudio ? try await audioAssets() : nil
+        let audioModel = needsAudio ? LoadedModel(model: try await model(Self.audioModel)) : nil
         let loaded = Set(loadedFunctions)
         let cap = maxPreparationMemory
         let parallel = max(1, ProcessInfo.processInfo.activeProcessorCount - 1)
 
-        var progress = items.map { Progress(soft: Array(repeating: nil, count: $0.images.count), remaining: $0.images.count) }
+        var progress = items.map { Progress(soft: Array(repeating: nil, count: $0.media.count), remaining: $0.media.count) }
         var order: [(item: Int, image: Int)] = []
         var ready: [(item: Int, sequence: Sequence)] = []
         var rejected = 0
         for (index, item) in items.enumerated() {
-            if item.images.isEmpty {
+            if item.media.isEmpty {
                 do {
                     ready.append((index, try sequence(for: item, soft: [], loaded: loaded)))
                 } catch let error as GemmbeddingsError where error.isPerItem {
@@ -185,15 +215,16 @@ extension Embedder {
                     emit(Embedding(index: index, result: .failure(error)))
                 }
             } else {
-                order += item.images.indices.map { (index, $0) }
+                order += item.media.indices.map { (index, $0) }
             }
         }
 
         try await withThrowingTaskGroup(of: Event.self) { group in
             var nextImage = 0
             var preparing = 0, preparingBytes = 0, inputsBytes = 0
-            var prepared: [(item: Int, image: Int, inputs: VisionInputs, cost: Cost)] = []
-            var visionRunning = false
+            var preparedVision: [(item: Int, media: Int, inputs: VisionInputs, cost: Cost)] = []
+            var preparedAudio: [(item: Int, media: Int, inputs: AudioInputs, cost: Cost)] = []
+            var visionRunning = false, audioRunning = false
             var textJobs: [(function: Manifest.Function, members: [(item: Int, sequence: Sequence)])] = []
             var textRunning = 0
             var finished = rejected
@@ -201,13 +232,14 @@ extension Embedder {
             while finished < items.count {
                 try Task.checkCancellation()
 
-                while nextImage < order.count, preparing < parallel, prepared.count + preparing < Self.preparedAhead {
+                while nextImage < order.count, preparing < parallel,
+                      preparedVision.count + preparedAudio.count + preparing < Self.preparedAhead {
                     let (item, image) = order[nextImage]
                     if progress[item].failed {
                         nextImage += 1
                         continue
                     }
-                    let source = items[item].images[image]
+                    let source = items[item].media[image]
                     let cost = Self.cost(of: source, detail: items[item].detail)
                     guard preparing == 0 || preparingBytes + inputsBytes + cost.preparing + cost.inputs <= cap else { break }
                     nextImage += 1
@@ -218,8 +250,13 @@ extension Embedder {
                     group.addTask {
                         do {
                             try Task.checkCancellation()
-                            let inputs = try autoreleasepool { try Self.prepare(source, detail: detail, assets: assets!) }
-                            return .prepared(item: item, image: image, inputs, cost)
+                            let inputs: Prepared = try autoreleasepool {
+                                switch source {
+                                case .image(let image): .vision(try Self.prepare(image, detail: detail, assets: assets!))
+                                case .audio(let clip): .audio(try Self.prepare(clip, assets: audio!))
+                                }
+                            }
+                            return .prepared(item: item, media: image, inputs, cost)
                         } catch is CancellationError {
                             throw CancellationError()
                         } catch {
@@ -228,8 +265,8 @@ extension Embedder {
                     }
                 }
 
-                while !visionRunning, !prepared.isEmpty {
-                    let job = prepared.removeFirst()
+                while !visionRunning, !preparedVision.isEmpty {
+                    let job = preparedVision.removeFirst()
                     if progress[job.item].failed {
                         inputsBytes -= job.cost.inputs
                         continue
@@ -238,7 +275,21 @@ extension Embedder {
                     group.addTask {
                         try Task.checkCancellation()
                         let soft = try await Self.vision(visionModel!.model, job.inputs)
-                        return .vision(item: job.item, image: job.image, soft, job.cost)
+                        return .encoded(item: job.item, media: job.media, soft, job.cost, audio: false)
+                    }
+                }
+
+                while !audioRunning, !preparedAudio.isEmpty {
+                    let job = preparedAudio.removeFirst()
+                    if progress[job.item].failed {
+                        inputsBytes -= job.cost.inputs
+                        continue
+                    }
+                    audioRunning = true
+                    group.addTask {
+                        try Task.checkCancellation()
+                        let soft = try await Self.encodeAudio(audioModel!.model, job.inputs)
+                        return .encoded(item: job.item, media: job.media, soft, job.cost, audio: true)
                     }
                 }
 
@@ -261,13 +312,16 @@ extension Embedder {
                     throw GemmbeddingsError.predictionFailed("pipeline stalled with \(items.count - finished) inputs left")
                 }
                 switch event {
-                case .prepared(let item, let image, let inputs, let cost):
+                case .prepared(let item, let media, let inputs, let cost):
                     preparing -= 1
                     preparingBytes -= cost.preparing
                     if progress[item].failed {
                         inputsBytes -= cost.inputs
                     } else {
-                        prepared.append((item, image, inputs, cost))
+                        switch inputs {
+                        case .vision(let vision): preparedVision.append((item, media, vision, cost))
+                        case .audio(let clip): preparedAudio.append((item, media, clip, cost))
+                        }
                     }
                 case .prepareFailed(let item, let error, let cost):
                     preparing -= 1
@@ -278,11 +332,11 @@ extension Embedder {
                         finished += 1
                         emit(Embedding(index: item, result: .failure(error)))
                     }
-                case .vision(let item, let image, let soft, let cost):
-                    visionRunning = false
+                case .encoded(let item, let media, let soft, let cost, let isAudio):
+                    if isAudio { audioRunning = false } else { visionRunning = false }
                     inputsBytes -= cost.inputs
                     guard !progress[item].failed else { break }
-                    progress[item].soft[image] = soft
+                    progress[item].soft[media] = soft
                     progress[item].remaining -= 1
                     if progress[item].remaining == 0 {
                         let soft = progress[item].soft.map { $0! }
@@ -327,14 +381,15 @@ extension Embedder {
             case .text(let text):
                 pieces.append(.tokens(tokenizer.tokenize(prefix + text, limit: limit)))
                 prefix = ""
-            case .image:
+            case .image, .audio:
                 if !prefix.isEmpty {
                     pieces.append(.tokens(tokenizer.tokenize(prefix, limit: limit)))
                     prefix = ""
                 }
-                pieces.append(.tokens([Self.beginImage]))
+                let isAudio = if case .audio = element { true } else { false }
+                pieces.append(.tokens([isAudio ? Self.beginAudio : Self.beginImage]))
                 pieces.append(.soft(soft[next]))
-                pieces.append(.tokens([Self.endImage]))
+                pieces.append(.tokens([isAudio ? Self.endAudio : Self.endImage]))
                 next += 1
             }
         }
@@ -368,6 +423,13 @@ extension Embedder {
                     height: height, width: width, tokens: item.detail.tokens(width: width, height: height))
                 let side = VisionInputs.patch * VisionInputs.pool
                 total += 2 + (target.height / side) * (target.width / side)
+            case .audio(let clip):
+                if !prefix.isEmpty {
+                    total += count(prefix)
+                    prefix = ""
+                }
+                guard let samples = clip.sampleCount() else { throw GemmbeddingsError.invalidAsset("could not read audio length") }
+                total += 2 + AudioFeatures.tokens(frames: min(AudioFeatures.validFrames(samples: samples), Self.audioFrames))
             }
         }
         if !prefix.isEmpty { total += count(prefix) }
@@ -387,7 +449,8 @@ extension Embedder {
         var pieces = sequence.pieces
         let eos = pieces.removeLast()
         for index in pieces.indices.reversed() where excess > 0 {
-            guard index > 0, case .tokens(let ids) = pieces[index], ids != [Self.beginImage], ids != [Self.endImage]
+            guard index > 0, case .tokens(let ids) = pieces[index],
+                  ![[Self.beginImage], [Self.endImage], [Self.beginAudio], [Self.endAudio]].contains(ids)
             else { continue }
             let cut = min(excess, ids.count)
             pieces[index] = .tokens(Array(ids.dropLast(cut)))
@@ -397,7 +460,8 @@ extension Embedder {
         return Sequence(pieces: pieces + [eos])
     }
 
-    private static func cost(of source: ImageInput, detail: ImageDetail) -> Cost {
+    private static func cost(of media: Media, detail: ImageDetail) -> Cost {
+        guard case .image(let source) = media else { return Cost(preparing: 8 << 20, inputs: 2 << 20) }
         let (width, height) = source.pixelSize() ?? (4096, 4096)
         let tokens = detail.tokens(width: width, height: height)
         let target = VisionInputs.targetSize(height: height, width: width, tokens: tokens)
@@ -416,11 +480,23 @@ extension Embedder {
         return try VisionInputs(image: try RGBImage(image), tokens: tokens, table: assets.positions)
     }
 
+    static func prepare(_ clip: AudioInput, assets: AudioAssets) throws -> AudioInputs {
+        try AudioInputs(samples: try clip.decode(), frames: assets.frames, filters: assets.filters)
+    }
+
+    static func encodeAudio(_ model: MLModel, _ inputs: AudioInputs) async throws -> SoftTokens {
+        let output = try await model.prediction(from: inputs.provider)
+        guard let array = output.featureValue(for: "soft_tokens")?.multiArrayValue,
+              array.shape.count == 4, array.shape[3].intValue == inputs.budget
+        else { throw GemmbeddingsError.predictionFailed("audio model returned no soft tokens") }
+        return SoftTokens(array: array, count: inputs.tokens, channelAxis: 1, tokenAxis: 3)
+    }
+
     static func vision(_ model: MLModel, _ inputs: VisionInputs) async throws -> SoftTokens {
         let output = try await model.prediction(from: inputs.provider)
         guard let array = output.featureValue(for: "soft_tokens")?.multiArrayValue,
               array.shape.count == 3, array.shape[1].intValue == inputs.budget
         else { throw GemmbeddingsError.predictionFailed("vision model returned no soft tokens") }
-        return SoftTokens(array: array, count: inputs.tokens)
+        return SoftTokens(array: array, count: inputs.tokens, channelAxis: 2, tokenAxis: 1)
     }
 }

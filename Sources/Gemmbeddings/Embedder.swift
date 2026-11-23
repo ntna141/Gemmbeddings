@@ -15,14 +15,17 @@ public final class Embedder: Sendable {
     let modelURL: URL
     let computeUnits: MLComputeUnits
     let visionComputeUnits: MLComputeUnits
+    let audioComputeUnits: MLComputeUnits
     let rope: RopeTables
     let maxPreparationMemory: Int
     let state = Mutex(LoadedFunctions())
     let vision = Mutex<VisionAssets?>(nil)
+    let audio = Mutex<AudioAssets?>(nil)
 
     private init(
         dimensions: Dimensions, tokenizer: GemmaTokenizer, functions: [Manifest.Function], table: TokenTable,
-        directory: URL, computeUnits: MLComputeUnits, visionComputeUnits: MLComputeUnits, maxPreparationMemory: Int
+        directory: URL, computeUnits: MLComputeUnits, visionComputeUnits: MLComputeUnits,
+        audioComputeUnits: MLComputeUnits, maxPreparationMemory: Int
     ) {
         self.dimensions = dimensions
         self.tokenizer = tokenizer
@@ -32,23 +35,24 @@ public final class Embedder: Sendable {
         modelURL = ModelStore.compiledURL(.text, in: directory)
         self.computeUnits = computeUnits
         self.visionComputeUnits = visionComputeUnits
+        self.audioComputeUnits = audioComputeUnits
         self.maxPreparationMemory = maxPreparationMemory
         rope = RopeTables(maxPosition: functions.last!.tokens)
     }
 
     @concurrent public static func load(
         from directory: URL, dimensions: Dimensions = .d512, computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
-        visionComputeUnits: MLComputeUnits = .cpuAndGPU, maxPreparationMemory: Int = 512 << 20
+        visionComputeUnits: MLComputeUnits = .cpuAndGPU, audioComputeUnits: MLComputeUnits = .cpuAndNeuralEngine,
+        maxPreparationMemory: Int = 512 << 20
     ) async throws -> Embedder {
         try await ModelStore.prepare(.text, directory: directory)
         let manifest = try Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName))
-        let tokenizer = try GemmaTokenizer(
-            tokenizerJsonURL: directory.appendingPathComponent(ModelStore.tokenizerFile))
+        let tokenizer = try GemmaTokenizer(url: directory.appendingPathComponent(ModelStore.tokenizerFile))
         let table = try TokenTable(url: directory.appendingPathComponent(ModelStore.tableFile))
         return Embedder(
             dimensions: dimensions, tokenizer: tokenizer, functions: manifest.functions.sorted { $0.tokens < $1.tokens },
             table: table, directory: directory, computeUnits: computeUnits, visionComputeUnits: visionComputeUnits,
-            maxPreparationMemory: maxPreparationMemory)
+            audioComputeUnits: audioComputeUnits, maxPreparationMemory: maxPreparationMemory)
     }
 
     @concurrent public func embed(_ input: Input) async throws -> [Float] {
@@ -362,11 +366,13 @@ struct Sequence: Sendable {
 struct SoftTokens: @unchecked Sendable {
     let array: MLMultiArray
     let count: Int
+    let channelAxis: Int
+    let tokenAxis: Int
 
     func write(to destination: UnsafeMutablePointer<Float16>, offset: Int, stride: Int) {
-        let channelStride = array.strides[2].intValue
-        let tokenStride = array.strides[1].intValue
-        let channels = array.shape[2].intValue
+        let channelStride = array.strides[channelAxis].intValue
+        let tokenStride = array.strides[tokenAxis].intValue
+        let channels = array.shape[channelAxis].intValue
         if array.dataType == .float16 {
             let source = array.dataPointer.assumingMemoryBound(to: Float16.self)
             for c in 0..<channels {

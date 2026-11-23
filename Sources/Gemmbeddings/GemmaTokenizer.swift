@@ -13,37 +13,65 @@ final class GemmaTokenizer: Sendable {
     private let byteIds: [Int32]
     private let unkId: Int32
 
-    convenience init(tokenizerJsonURL: URL) throws {
-        try self.init(data: Data(contentsOf: tokenizerJsonURL))
+    convenience init(url: URL) throws {
+        guard let data = try? Data(contentsOf: url) else {
+            throw GemmbeddingsError.invalidAsset("missing \(url.lastPathComponent)")
+        }
+        try self.init(compressed: data)
     }
 
-    init(data: Data) throws {
-        var reader = TokenizerJSONReader(bytes: [UInt8](data))
-        guard let (rawVocab, rawMerges) = reader.vocabAndMerges() else {
-            throw GemmbeddingsError.invalidAsset("tokenizer.json is not a Gemma BPE tokenizer")
-        }
+    init(compressed: Data) throws {
+        guard let payload = try? (compressed as NSData).decompressed(using: .zlib) as Data,
+              let (tokens, pairs) = Self.read(payload)
+        else { throw GemmbeddingsError.invalidAsset("tokenizer.bin is not a Gemma BPE tokenizer") }
         var vocab: [[UInt8]: Int32] = [:]
-        vocab.reserveCapacity(rawVocab.count)
-        for (token, id) in rawVocab { vocab[token] = id }
+        vocab.reserveCapacity(tokens.count)
+        for (id, token) in tokens.enumerated() { vocab[token] = Int32(id) }
         func id(_ token: String) -> Int32? { vocab[Array(token.utf8)] }
         guard let bos = id("<bos>"), let eos = id("<eos>"), let pad = id("<pad>") else {
-            throw GemmbeddingsError.invalidAsset("tokenizer.json has no <bos>, <eos> or <pad>")
+            throw GemmbeddingsError.invalidAsset("tokenizer.bin has no <bos>, <eos> or <pad>")
         }
         var merges: [UInt64: (rank: Int32, id: Int32)] = [:]
-        merges.reserveCapacity(rawMerges.count)
-        for (rank, pair) in rawMerges.enumerated() {
-            guard let left = vocab[pair.0], let right = vocab[pair.1], let merged = vocab[pair.0 + pair.1]
-            else { continue }
-            merges[Self.key(left, right)] = (Int32(rank), merged)
+        merges.reserveCapacity(pairs.count)
+        for (rank, pair) in pairs.enumerated() {
+            guard let merged = vocab[tokens[Int(pair.0)] + tokens[Int(pair.1)]] else { continue }
+            merges[Self.key(pair.0, pair.1)] = (Int32(rank), merged)
         }
         self.vocab = vocab
-        maxTokenBytes = max(vocab.keys.map(\.count).max() ?? 1, 4)
+        maxTokenBytes = max(tokens.map(\.count).max() ?? 1, 4)
         self.merges = merges
         unkId = id("<unk>") ?? 3
         byteIds = (0..<256).map { id(String(format: "<0x%02X>", $0)) ?? id("<unk>") ?? 3 }
         bosId = bos
         eosId = eos
         padId = pad
+    }
+
+    private static func read(_ data: Data) -> (tokens: [[UInt8]], pairs: [(Int32, Int32)])? {
+        data.withUnsafeBytes { raw -> (tokens: [[UInt8]], pairs: [(Int32, Int32)])? in
+            func u32(_ offset: Int) -> Int { Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))) }
+            guard raw.count >= 12, raw.prefix(4).elementsEqual("GTB1".utf8) else { return nil }
+            let vocabCount = u32(4), mergeCount = u32(8)
+            guard vocabCount > 0, vocabCount < Int(Int32.max), raw.count >= 12 + vocabCount else { return nil }
+            let lengths = raw[12..<(12 + vocabCount)]
+            var offset = 12 + vocabCount
+            let bytesEnd = offset + lengths.reduce(0) { $0 + Int($1) }
+            guard raw.count == bytesEnd + mergeCount * 8 else { return nil }
+            var tokens: [[UInt8]] = []
+            tokens.reserveCapacity(vocabCount)
+            for length in lengths {
+                tokens.append(Array(raw[offset..<(offset + Int(length))]))
+                offset += Int(length)
+            }
+            var pairs: [(Int32, Int32)] = []
+            pairs.reserveCapacity(mergeCount)
+            for index in 0..<mergeCount {
+                let left = u32(bytesEnd + index * 8), right = u32(bytesEnd + index * 8 + 4)
+                guard left < vocabCount, right < vocabCount else { return nil }
+                pairs.append((Int32(left), Int32(right)))
+            }
+            return (tokens, pairs)
+        }
     }
 
     func encode(_ text: String, maxLength: Int) -> [Int32] {
@@ -119,120 +147,6 @@ final class GemmaTokenizer: Sendable {
 
     private static func key(_ left: Int32, _ right: Int32) -> UInt64 {
         UInt64(UInt32(bitPattern: left)) << 32 | UInt64(UInt32(bitPattern: right))
-    }
-}
-
-private struct TokenizerJSONReader {
-    let bytes: [UInt8]
-    var index = 0
-
-    init(bytes: [UInt8]) { self.bytes = bytes }
-
-    mutating func vocabAndMerges() -> (vocab: [([UInt8], Int32)], merges: [([UInt8], [UInt8])])? {
-        guard seek(key: "model") else { return nil }
-        let modelStart = index
-        guard seek(key: "vocab"), skipSpace(), consume(UInt8(ascii: "{")) else { return nil }
-        var vocab: [([UInt8], Int32)] = []
-        vocab.reserveCapacity(262_144)
-        while skipSpace(), !consume(UInt8(ascii: "}")) {
-            _ = consume(UInt8(ascii: ","))
-            _ = skipSpace()
-            guard let key = string(), skipSpace(), consume(UInt8(ascii: ":")), skipSpace(), let value = integer()
-            else { return nil }
-            vocab.append((key, Int32(value)))
-        }
-        index = modelStart
-        guard seek(key: "merges"), skipSpace(), consume(UInt8(ascii: "[")) else { return nil }
-        var merges: [([UInt8], [UInt8])] = []
-        merges.reserveCapacity(600_000)
-        while skipSpace(), !consume(UInt8(ascii: "]")) {
-            _ = consume(UInt8(ascii: ","))
-            guard skipSpace(), consume(UInt8(ascii: "[")), skipSpace(), let left = string(), skipSpace(),
-                consume(UInt8(ascii: ",")), skipSpace(), let right = string(), skipSpace(), consume(UInt8(ascii: "]"))
-            else { return nil }
-            merges.append((left, right))
-        }
-        return (vocab, merges)
-    }
-
-    private mutating func seek(key: String) -> Bool {
-        let pattern = Array("\"\(key)\"".utf8)
-        guard pattern.count <= bytes.count else { return false }
-        while index + pattern.count <= bytes.count {
-            if bytes[index] == pattern[0], Array(bytes[index..<(index + pattern.count)]) == pattern {
-                index += pattern.count
-                if skipSpace(), consume(UInt8(ascii: ":")) { return true }
-            } else {
-                index += 1
-            }
-        }
-        return false
-    }
-
-    @discardableResult
-    private mutating func skipSpace() -> Bool {
-        while index < bytes.count, [0x20, 0x0A, 0x0D, 0x09].contains(bytes[index]) { index += 1 }
-        return index < bytes.count
-    }
-
-    private mutating func consume(_ byte: UInt8) -> Bool {
-        guard index < bytes.count, bytes[index] == byte else { return false }
-        index += 1
-        return true
-    }
-
-    private mutating func integer() -> Int? {
-        var value = 0
-        var digits = 0
-        while index < bytes.count, (0x30...0x39).contains(bytes[index]) {
-            value = value * 10 + Int(bytes[index] - 0x30)
-            index += 1
-            digits += 1
-        }
-        return digits > 0 ? value : nil
-    }
-
-    private mutating func string() -> [UInt8]? {
-        guard consume(UInt8(ascii: "\"")) else { return nil }
-        var out: [UInt8] = []
-        var pendingHigh: UInt32?
-        while index < bytes.count {
-            let byte = bytes[index]
-            index += 1
-            if byte == UInt8(ascii: "\"") { return out }
-            guard byte == UInt8(ascii: "\\") else {
-                out.append(byte)
-                continue
-            }
-            guard index < bytes.count else { return nil }
-            let escape = bytes[index]
-            index += 1
-            switch escape {
-            case UInt8(ascii: "n"): out.append(0x0A)
-            case UInt8(ascii: "t"): out.append(0x09)
-            case UInt8(ascii: "r"): out.append(0x0D)
-            case UInt8(ascii: "b"): out.append(0x08)
-            case UInt8(ascii: "f"): out.append(0x0C)
-            case UInt8(ascii: "u"):
-                guard index + 4 <= bytes.count,
-                    let unit = UInt32(String(decoding: bytes[index..<(index + 4)], as: UTF8.self), radix: 16)
-                else { return nil }
-                index += 4
-                if (0xD800..<0xDC00).contains(unit) {
-                    pendingHigh = unit
-                    continue
-                }
-                var scalarValue = unit
-                if let high = pendingHigh, (0xDC00..<0xE000).contains(unit) {
-                    scalarValue = 0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00)
-                }
-                pendingHigh = nil
-                guard let scalar = Unicode.Scalar(scalarValue) else { return nil }
-                out += Array(String(Character(scalar)).utf8)
-            default: out.append(escape)
-            }
-        }
-        return nil
     }
 }
 

@@ -29,6 +29,7 @@ struct Manifest: Codable, Sendable, Equatable {
     let files: [File]
     let positionRows: Int?
     let budgets: [Int]?
+    let frames: Int?
 
     static let fileName = "manifest.json"
 
@@ -50,11 +51,13 @@ public enum ModelStore {
     public enum Component: String, Sendable, CaseIterable {
         case text
         case vision
+        case audio
 
         var package: String {
             switch self {
             case .text: "GemmbeddingsText"
             case .vision: "GemmbeddingsVision"
+            case .audio: "GemmbeddingsAudio"
             }
         }
 
@@ -62,13 +65,15 @@ public enum ModelStore {
             switch self {
             case .text: root
             case .vision: root.appendingPathComponent("vision", isDirectory: true)
+            case .audio: root.appendingPathComponent("audio", isDirectory: true)
             }
         }
     }
 
-    static let tokenizerFile = "tokenizer.json"
-    static let tableFile = "embeddings.bf16"
+    static let tokenizerFile = "tokenizer.bin"
+    static let tableFile = "embeddings.q8"
     static let positionsFile = "positions.bf16"
+    static let melFile = "mel.f32"
 
     public typealias Progress = @Sendable (_ file: String, _ completed: Int64, _ total: Int64) -> Void
 
@@ -78,7 +83,7 @@ public enum ModelStore {
             return false
         }
         let manager = FileManager.default
-        let sizesMatch = manifest.files.allSatisfy { file in
+        let sizesMatch = manifest.files.filter { !$0.path.hasPrefix(component.package + ".mlpackage/") }.allSatisfy { file in
             let url = directory.appendingPathComponent(file.path)
             return (try? manager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value == file.size
         }
@@ -150,7 +155,7 @@ public enum ModelStore {
         if manager.fileExists(atPath: manifestURL.path) { try manager.removeItem(at: manifestURL) }
         try manager.copyItem(at: remote, to: manifestURL)
         try await prepare(component, directory: directory)
-        manager.createFile(atPath: verifiedMarker(in: directory).path, contents: Data())
+        finish(component, directory: directory)
     }
 
     public static func handleBackgroundEvents(
@@ -170,7 +175,7 @@ public enum ModelStore {
             }
         }
         try await prepare(component, directory: directory)
-        FileManager.default.createFile(atPath: verifiedMarker(in: directory).path, contents: Data())
+        finish(component, directory: directory)
     }
 
     @concurrent public static func remove(_ component: Component = .text, from root: URL) async throws {
@@ -191,22 +196,38 @@ public enum ModelStore {
     }
 
     static func prepare(_ component: Component, directory: URL) async throws {
+        try await Compiler.shared.run(compiledURL(component, in: directory).standardizedFileURL) {
+            try await compile(component, directory: directory)
+        }
+    }
+
+    @concurrent private static func compile(_ component: Component, directory: URL) async throws {
         let manifest = try Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName))
         let wanted = stamp(component, for: manifest)
         if compiledStamp(component, in: directory) == wanted { return }
         let manager = FileManager.default
         let package = component.package
         let source = directory.appendingPathComponent(package + ".mlpackage")
-        guard manager.fileExists(atPath: source.path) else {
-            throw GemmbeddingsError.invalidAsset("missing \(source.lastPathComponent) in \(directory.path)")
-        }
+        guard manager.fileExists(atPath: source.path) else { throw GemmbeddingsError.notInstalled(component.rawValue) }
         let temporary = try await MLModel.compileModel(at: source)
         try wanted.write(to: temporary.appendingPathComponent(stampName), atomically: true, encoding: .utf8)
         let staged = directory.appendingPathComponent("\(package).\(UUID().uuidString).mlmodelc")
-        try manager.moveItem(at: temporary, to: staged)
-        let compiled = compiledURL(component, in: directory)
-        if manager.fileExists(atPath: compiled.path) { try manager.removeItem(at: compiled) }
-        try manager.moveItem(at: staged, to: compiled)
+        do {
+            try manager.moveItem(at: temporary, to: staged)
+            let compiled = compiledURL(component, in: directory)
+            if manager.fileExists(atPath: compiled.path) { try manager.removeItem(at: compiled) }
+            try manager.moveItem(at: staged, to: compiled)
+        } catch {
+            try? manager.removeItem(at: temporary)
+            try? manager.removeItem(at: staged)
+            throw error
+        }
+    }
+
+    private static func finish(_ component: Component, directory: URL) {
+        let manager = FileManager.default
+        manager.createFile(atPath: verifiedMarker(in: directory).path, contents: Data())
+        try? manager.removeItem(at: directory.appendingPathComponent(component.package + ".mlpackage"))
     }
 
     private static let stampName = "gemmbeddings-manifest"
@@ -245,6 +266,19 @@ public enum ModelStore {
             await Task.yield()
         }
         return digest.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+private actor Compiler {
+    static let shared = Compiler()
+    private var running: [URL: Task<Void, any Error>] = [:]
+
+    func run(_ key: URL, _ work: @escaping @Sendable () async throws -> Void) async throws {
+        if let task = running[key] { return try await task.value }
+        let task = Task { try await work() }
+        running[key] = task
+        defer { running[key] = nil }
+        try await task.value
     }
 }
 

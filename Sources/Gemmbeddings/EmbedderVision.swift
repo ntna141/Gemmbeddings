@@ -35,6 +35,7 @@ public enum Capability: Sendable, Hashable, CaseIterable {
     case queries
     case documents
     case images
+    case audio
 }
 
 public enum Part: Sendable {
@@ -42,6 +43,8 @@ public enum Part: Sendable {
     case image(CGImage)
     case imageFile(URL)
     case pdfPage(URL, page: Int)
+    case audio([Float], sampleRate: Double)
+    case audioFile(URL)
 }
 
 enum ImageInput: Sendable {
@@ -78,6 +81,12 @@ enum ImageInput: Sendable {
     }
 }
 
+struct AudioAssets: Sendable {
+    let modelURL: URL
+    let frames: Int
+    let filters: MelFilters
+}
+
 struct VisionAssets: Sendable {
     let modelURL: URL
     let budgets: [Int]
@@ -88,11 +97,19 @@ extension Embedder {
     static let beginImage: Int32 = 255_999
     static let endImage: Int32 = 258_882
     static let visionModel = "vision"
+    static let audioModel = "audio"
+    static let beginAudio: Int32 = 256_000
+    static let endAudio: Int32 = 258_883
+    static let audioFrames = 3000
 
     @concurrent public func load(_ capability: Capability) async throws {
         if capability == .images {
             let assets = try await visionAssets()
             try await loadModels([(Self.visionModel, assets.modelURL, nil, visionComputeUnits)])
+        }
+        if capability == .audio {
+            let assets = try await audioAssets()
+            try await loadModels([(Self.audioModel, assets.modelURL, nil, audioComputeUnits)])
         }
         try await load(textFunctions(for: capability))
         state.withLock { _ = $0.capabilities.insert(capability) }
@@ -106,6 +123,7 @@ extension Embedder {
         let kept = Set(remaining.flatMap(textFunctions(for:)))
         var names = textFunctions(for: capability).filter { !kept.contains($0) }
         if capability == .images { names.append(Self.visionModel) }
+        if capability == .audio { names.append(Self.audioModel) }
         unload(names)
     }
 
@@ -119,12 +137,32 @@ extension Embedder {
             return [functions[0].name]
         case .documents:
             return functions.map(\.name)
+        case .audio:
+            let needed = [5, 10, 20, 30].map { seconds in
+                let tokens = AudioFeatures.tokens(frames: AudioFeatures.validFrames(samples: seconds * 16_000)) + 4
+                return (functions.first { $0.tokens >= tokens } ?? functions.last!).name
+            }
+            return Array(Set(needed)).sorted()
         case .images:
             let needed = ImageDetail.budgets.map { tokens in
                 (functions.first { $0.tokens >= tokens + 4 } ?? functions.last!).name
             }
             return Array(Set(needed)).sorted()
         }
+    }
+
+    func audioAssets() async throws -> AudioAssets {
+        if let assets = audio.withLock({ $0 }) { return assets }
+        guard ModelStore.isInstalled(.audio, in: directory) else { throw GemmbeddingsError.notInstalled("audio") }
+        let folder = ModelStore.Component.audio.directory(in: directory)
+        try await ModelStore.prepare(.audio, directory: folder)
+        let manifest = try Manifest(contentsOf: folder.appendingPathComponent(Manifest.fileName))
+        guard let frames = manifest.frames else { throw GemmbeddingsError.invalidAsset("audio manifest has no frames") }
+        let assets = AudioAssets(
+            modelURL: ModelStore.compiledURL(.audio, in: folder), frames: frames,
+            filters: try MelFilters(url: folder.appendingPathComponent(ModelStore.melFile)))
+        audio.withLock { $0 = assets }
+        return assets
     }
 
     func visionAssets() async throws -> VisionAssets {
