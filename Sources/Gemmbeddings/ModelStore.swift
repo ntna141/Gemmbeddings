@@ -3,26 +3,36 @@ import CryptoKit
 import Foundation
 import Synchronization
 
-public struct Manifest: Codable, Sendable, Equatable {
-    public struct Function: Codable, Sendable, Equatable {
-        public let name: String
-        public let tokens: Int
-        public let slots: Int
+struct Manifest: Codable, Sendable, Equatable {
+    struct Function: Codable, Sendable, Equatable {
+        let name: String
+        let tokens: Int
+        let slots: Int
+        let patches: Int?
+
+        init(name: String, tokens: Int, slots: Int, patches: Int? = nil) {
+            self.name = name
+            self.tokens = tokens
+            self.slots = slots
+            self.patches = patches
+        }
     }
 
-    public struct File: Codable, Sendable, Equatable {
-        public let path: String
-        public let size: Int64
-        public let sha256: String
+    struct File: Codable, Sendable, Equatable {
+        let path: String
+        let size: Int64
+        let sha256: String
     }
 
-    public let format: Int
-    public let functions: [Function]
-    public let files: [File]
+    let format: Int
+    let functions: [Function]
+    let files: [File]
+    let positionRows: Int?
+    let budgets: [Int]?
 
     static let fileName = "manifest.json"
 
-    public init(contentsOf url: URL) throws {
+    init(contentsOf url: URL) throws {
         do {
             self = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url))
         } catch {
@@ -37,13 +47,33 @@ public struct Manifest: Codable, Sendable, Equatable {
 }
 
 public enum ModelStore {
-    static let package = "GemmbeddingsText"
+    public enum Component: String, Sendable, CaseIterable {
+        case text
+        case vision
+
+        var package: String {
+            switch self {
+            case .text: "GemmbeddingsText"
+            case .vision: "GemmbeddingsVision"
+            }
+        }
+
+        func directory(in root: URL) -> URL {
+            switch self {
+            case .text: root
+            case .vision: root.appendingPathComponent("vision", isDirectory: true)
+            }
+        }
+    }
+
     static let tokenizerFile = "tokenizer.json"
     static let tableFile = "embeddings.bf16"
+    static let positionsFile = "positions.bf16"
 
     public typealias Progress = @Sendable (_ file: String, _ completed: Int64, _ total: Int64) -> Void
 
-    public static func isInstalled(in directory: URL) -> Bool {
+    public static func isInstalled(_ component: Component = .text, in root: URL) -> Bool {
+        let directory = component.directory(in: root)
         guard let manifest = try? Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName)) else {
             return false
         }
@@ -53,26 +83,26 @@ public enum ModelStore {
             return (try? manager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value == file.size
         }
         return sizesMatch && manager.fileExists(atPath: verifiedMarker(in: directory).path)
-            && compiledStamp(in: directory) == stamp(for: manifest)
+            && compiledStamp(component, in: directory) == stamp(component, for: manifest)
     }
 
     public static var backgroundSessionIdentifier: String {
         "\(Bundle.main.bundleIdentifier ?? "Gemmbeddings").gemmbeddings-download"
     }
 
-    public static func download(
-        from base: URL, to directory: URL, session: URLSession? = nil, progress: Progress? = nil
+    @concurrent public static func download(
+        _ component: Component = .text, from root: URL, to rootDirectory: URL, session: URLSession? = nil,
+        progress: Progress? = nil
     ) async throws {
-        guard #available(iOS 18, macOS 15, *) else {
-            throw GemmbeddingsError.unsupported("multifunction Core ML models need iOS 18 / macOS 15")
-        }
+        let base = component.directory(in: root)
+        let directory = component.directory(in: rootDirectory)
         let manager = FileManager.default
         try manager.createDirectory(at: directory, withIntermediateDirectories: true)
         let manifestURL = directory.appendingPathComponent(Manifest.fileName)
         let remote = try await fetch(base.appendingPathComponent(Manifest.fileName), session: session ?? .shared)
         defer { try? manager.removeItem(at: remote) }
         let manifest = try Manifest(contentsOf: remote)
-        if let local = try? Manifest(contentsOf: manifestURL), local == manifest, isInstalled(in: directory) { return }
+        if let local = try? Manifest(contentsOf: manifestURL), local == manifest, isInstalled(component, in: rootDirectory) { return }
         try? manager.removeItem(at: verifiedMarker(in: directory))
 
         let written = Tally()
@@ -86,7 +116,7 @@ public enum ModelStore {
         var missing: [Manifest.File] = []
         for file in manifest.files {
             let destination = directory.appendingPathComponent(file.path)
-            if manager.fileExists(atPath: destination.path), try checksum(of: destination) == file.sha256 {
+            if manager.fileExists(atPath: destination.path), try await checksum(of: destination) == file.sha256 {
                 report(file.path, file.size)
             } else {
                 missing.append(file)
@@ -103,7 +133,7 @@ public enum ModelStore {
                             try await BackgroundDownloader.shared.file(at: url) { report(file.path, $0) }
                         }
                     defer { try? FileManager.default.removeItem(at: temporary) }
-                    let actual = try checksum(of: temporary)
+                    let actual = try await checksum(of: temporary)
                     guard actual == file.sha256 else {
                         throw GemmbeddingsError.downloadFailed("\(file.path): checksum \(actual), expected \(file.sha256)")
                     }
@@ -119,36 +149,34 @@ public enum ModelStore {
         }
         if manager.fileExists(atPath: manifestURL.path) { try manager.removeItem(at: manifestURL) }
         try manager.copyItem(at: remote, to: manifestURL)
-        try await prepare(directory: directory)
+        try await prepare(component, directory: directory)
         manager.createFile(atPath: verifiedMarker(in: directory).path, contents: Data())
     }
 
     public static func handleBackgroundEvents(
         forSession identifier: String, completionHandler: @escaping @Sendable () -> Void
     ) -> Bool {
-        guard #available(iOS 18, macOS 15, *) else { return false }
         return BackgroundDownloader.shared.handleEvents(forSession: identifier, completionHandler: completionHandler)
     }
 
-    public static func install(from directory: URL) async throws {
-        guard #available(iOS 18, macOS 15, *) else {
-            throw GemmbeddingsError.unsupported("multifunction Core ML models need iOS 18 / macOS 15")
-        }
-        if isInstalled(in: directory) { return }
+    @concurrent public static func install(_ component: Component = .text, from root: URL) async throws {
+        if isInstalled(component, in: root) { return }
+        let directory = component.directory(in: root)
         let manifest = try Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName))
         for file in manifest.files {
-            let actual = try checksum(of: directory.appendingPathComponent(file.path))
+            let actual = try await checksum(of: directory.appendingPathComponent(file.path))
             guard actual == file.sha256 else {
                 throw GemmbeddingsError.invalidAsset("\(file.path): checksum \(actual), expected \(file.sha256)")
             }
         }
-        try await prepare(directory: directory)
+        try await prepare(component, directory: directory)
         FileManager.default.createFile(atPath: verifiedMarker(in: directory).path, contents: Data())
     }
 
-    public static func remove(from directory: URL) throws {
+    @concurrent public static func remove(_ component: Component = .text, from root: URL) async throws {
         let manager = FileManager.default
-        var names = [package + ".mlmodelc", Manifest.fileName, verifiedMarker(in: directory).lastPathComponent]
+        let directory = component.directory(in: root)
+        var names = [component.package + ".mlmodelc", Manifest.fileName, verifiedMarker(in: directory).lastPathComponent]
         if let manifest = try? Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName)) {
             names += Set(manifest.files.map { String($0.path.split(separator: "/").first!) })
         }
@@ -158,16 +186,16 @@ public enum ModelStore {
         }
     }
 
-    static func compiledURL(in directory: URL) -> URL {
-        directory.appendingPathComponent(package + ".mlmodelc")
+    static func compiledURL(_ component: Component, in directory: URL) -> URL {
+        directory.appendingPathComponent(component.package + ".mlmodelc")
     }
 
-    @available(iOS 18, macOS 15, *)
-    static func prepare(directory: URL) async throws {
+    static func prepare(_ component: Component, directory: URL) async throws {
         let manifest = try Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName))
-        let wanted = stamp(for: manifest)
-        if compiledStamp(in: directory) == wanted { return }
+        let wanted = stamp(component, for: manifest)
+        if compiledStamp(component, in: directory) == wanted { return }
         let manager = FileManager.default
+        let package = component.package
         let source = directory.appendingPathComponent(package + ".mlpackage")
         guard manager.fileExists(atPath: source.path) else {
             throw GemmbeddingsError.invalidAsset("missing \(source.lastPathComponent) in \(directory.path)")
@@ -176,19 +204,19 @@ public enum ModelStore {
         try wanted.write(to: temporary.appendingPathComponent(stampName), atomically: true, encoding: .utf8)
         let staged = directory.appendingPathComponent("\(package).\(UUID().uuidString).mlmodelc")
         try manager.moveItem(at: temporary, to: staged)
-        let compiled = compiledURL(in: directory)
+        let compiled = compiledURL(component, in: directory)
         if manager.fileExists(atPath: compiled.path) { try manager.removeItem(at: compiled) }
         try manager.moveItem(at: staged, to: compiled)
     }
 
     private static let stampName = "gemmbeddings-manifest"
 
-    private static func stamp(for manifest: Manifest) -> String {
-        manifest.files.filter { $0.path.hasPrefix(package + ".mlpackage/") }.map(\.sha256).sorted().joined(separator: ",")
+    private static func stamp(_ component: Component, for manifest: Manifest) -> String {
+        manifest.files.filter { $0.path.hasPrefix(component.package + ".mlpackage/") }.map(\.sha256).sorted().joined(separator: ",")
     }
 
-    private static func compiledStamp(in directory: URL) -> String? {
-        try? String(contentsOf: compiledURL(in: directory).appendingPathComponent(stampName), encoding: .utf8)
+    private static func compiledStamp(_ component: Component, in directory: URL) -> String? {
+        try? String(contentsOf: compiledURL(component, in: directory).appendingPathComponent(stampName), encoding: .utf8)
     }
 
     private static func verifiedMarker(in directory: URL) -> URL {
@@ -207,18 +235,19 @@ public enum ModelStore {
         return temporary
     }
 
-    static func checksum(of file: URL) throws -> String {
+    static func checksum(of file: URL) async throws -> String {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var digest = SHA256()
         while let chunk = try handle.read(upToCount: 4 << 20), !chunk.isEmpty {
             digest.update(data: chunk)
+            try Task.checkCancellation()
+            await Task.yield()
         }
         return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
 
-@available(iOS 18, macOS 15, *)
 private final class Tally: Sendable {
     let bytes = Mutex([String: Int64]())
 }

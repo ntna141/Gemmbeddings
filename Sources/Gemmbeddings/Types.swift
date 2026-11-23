@@ -5,6 +5,16 @@ public enum GemmbeddingsError: Error, Equatable, LocalizedError {
     case unsupported(String)
     case predictionFailed(String)
     case downloadFailed(String)
+    case notLoaded(String)
+    case notInstalled(String)
+    case tooLong(limit: Int)
+
+    var isPerItem: Bool {
+        switch self {
+        case .tooLong, .invalidAsset: true
+        default: false
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -12,6 +22,9 @@ public enum GemmbeddingsError: Error, Equatable, LocalizedError {
         case .unsupported(let reason): "Gemmbeddings unsupported: \(reason)"
         case .predictionFailed(let reason): "Gemmbeddings prediction failed: \(reason)"
         case .downloadFailed(let reason): "Gemmbeddings download failed: \(reason)"
+        case .notLoaded(let name): "Gemmbeddings \(name) is not loaded; call load first"
+        case .notInstalled(let component): "Gemmbeddings \(component) model is not installed"
+        case .tooLong(let limit): "Gemmbeddings input is longer than \(limit) tokens"
         }
     }
 }

@@ -2,96 +2,94 @@
 import Foundation
 import Synchronization
 
-@available(iOS 18, macOS 15, *)
 public final class Embedder: Sendable {
     static let nativeDimensions = 768
-    static let maxInFlight = 4
 
     public let dimensions: Dimensions
-    public let tokenizer: GemmaTokenizer
-    public let functions: [Manifest.Function]
+    let tokenizer: GemmaTokenizer
+    let functions: [Manifest.Function]
     public var maxTokens: Int { functions.last!.tokens }
-    public let maxLoadedFunctions: Int
 
-    private let table: TokenTable
-    private let modelURL: URL
-    private let computeUnits: MLComputeUnits
-    private let rope: RopeTables
-    private let state = Mutex(LoadedFunctions())
+    let table: TokenTable
+    let directory: URL
+    let modelURL: URL
+    let computeUnits: MLComputeUnits
+    let visionComputeUnits: MLComputeUnits
+    let rope: RopeTables
+    let maxPreparationMemory: Int
+    let state = Mutex(LoadedFunctions())
+    let vision = Mutex<VisionAssets?>(nil)
 
     private init(
         dimensions: Dimensions, tokenizer: GemmaTokenizer, functions: [Manifest.Function], table: TokenTable,
-        modelURL: URL, computeUnits: MLComputeUnits, maxLoadedFunctions: Int
+        directory: URL, computeUnits: MLComputeUnits, visionComputeUnits: MLComputeUnits, maxPreparationMemory: Int
     ) {
         self.dimensions = dimensions
         self.tokenizer = tokenizer
         self.functions = functions
         self.table = table
-        self.modelURL = modelURL
+        self.directory = directory
+        modelURL = ModelStore.compiledURL(.text, in: directory)
         self.computeUnits = computeUnits
-        self.maxLoadedFunctions = maxLoadedFunctions
+        self.visionComputeUnits = visionComputeUnits
+        self.maxPreparationMemory = maxPreparationMemory
         rope = RopeTables(maxPosition: functions.last!.tokens)
     }
 
-    public static func load(
+    @concurrent public static func load(
         from directory: URL, dimensions: Dimensions = .d512, computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
-        maxLoadedFunctions: Int = 2
+        visionComputeUnits: MLComputeUnits = .cpuAndGPU, maxPreparationMemory: Int = 512 << 20
     ) async throws -> Embedder {
-        try await ModelStore.prepare(directory: directory)
+        try await ModelStore.prepare(.text, directory: directory)
         let manifest = try Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName))
         let tokenizer = try GemmaTokenizer(
             tokenizerJsonURL: directory.appendingPathComponent(ModelStore.tokenizerFile))
         let table = try TokenTable(url: directory.appendingPathComponent(ModelStore.tableFile))
         return Embedder(
             dimensions: dimensions, tokenizer: tokenizer, functions: manifest.functions.sorted { $0.tokens < $1.tokens },
-            table: table, modelURL: ModelStore.compiledURL(in: directory), computeUnits: computeUnits,
-            maxLoadedFunctions: max(1, maxLoadedFunctions))
+            table: table, directory: directory, computeUnits: computeUnits, visionComputeUnits: visionComputeUnits,
+            maxPreparationMemory: maxPreparationMemory)
     }
 
-    public func embed(query: String) async throws -> [Float] {
-        try await embed(query, prompt: .searchQuery)
+    @concurrent public func embed(_ input: Input) async throws -> [Float] {
+        try await single(Item(input))
     }
 
-    public func embed(document: String, title: String? = nil) async throws -> [Float] {
-        try await embed(document, prompt: .document(title: title))
+    public func embeddings(_ inputs: [Input]) -> Embeddings {
+        embeddings(items: inputs.map(Item.init))
     }
 
-    public func embed(_ text: String, prompt: Prompt) async throws -> [Float] {
-        try await embed([(text, prompt)])[0]
+    @concurrent public func tokenCount(of input: Input) async throws -> Int {
+        try tokens(in: Item(input))
     }
 
-    public func embed(_ texts: [String], prompt: Prompt) async throws -> [[Float]] {
-        try await embed(texts.map { ($0, prompt) })
+    @concurrent public func willTruncate(_ input: Input) async throws -> Bool {
+        let limit = try limit(for: input.truncation, loaded: Set(loadedFunctions))
+        return try tokens(in: Item(input), upTo: limit + 1) > limit
     }
 
-    public func embed(_ items: [(text: String, prompt: Prompt)]) async throws -> [[Float]] {
-        let tokenized = items.map { tokenizer.encode($0.prompt.apply(to: $0.text), maxLength: maxTokens) }
-        let jobs = Self.plan(tokenized.map(\.count), functions: functions)
-        let vectors = try await withThrowingTaskGroup(of: [(Int, [Float])].self) { group in
-            var result = [[Float]](repeating: [], count: items.count)
-            var next = 0
-            func addJob() {
-                guard next < jobs.count else { return }
-                let job = jobs[next]
-                next += 1
-                group.addTask {
-                    let output = try await self.run(job.function, texts: job.indexes.map { tokenized[$0] })
-                    return Array(zip(job.indexes, output))
-                }
-            }
-            for _ in 0..<min(Self.maxInFlight, jobs.count) { addJob() }
-            for try await pairs in group {
-                for (index, vector) in pairs { result[index] = vector }
-                addJob()
-            }
-            return result
-        }
-        return vectors.map(dimensions.truncate)
+    @concurrent public func pageCount(ofPDFAt url: URL) async throws -> Int {
+        try ImageSource.pageCount(at: url)
     }
+
+    public var functionNames: [String] { functions.map(\.name) }
+
+    public var largestLoadedSize: Int? { try? largestLoaded(Set(loadedFunctions)) }
 
     struct Job: Equatable {
         let function: Manifest.Function
         let indexes: [Int]
+    }
+
+    static func plan(_ counts: [Int], functions all: [Manifest.Function], loaded: Set<String>) throws -> [Job] {
+        let functions = all.filter { loaded.contains($0.name) }
+        for count in counts {
+            let needed = all.first { count <= $0.tokens } ?? all.last!
+            guard functions.contains(where: { $0.tokens >= needed.tokens }) else {
+                throw GemmbeddingsError.notLoaded(needed.name)
+            }
+        }
+        return plan(counts, functions: functions)
     }
 
     static func plan(_ counts: [Int], functions: [Manifest.Function]) -> [Job] {
@@ -114,65 +112,97 @@ public final class Embedder: Sendable {
         return jobs
     }
 
-    public func prewarm(_ names: [String]? = nil) async throws {
-        for function in functions where (names ?? [functions[0].name]).contains(function.name) {
-            _ = try await model(function.name)
+    @concurrent public func load(_ names: [String]? = nil) async throws {
+        try await loadModels(try selected(names).map { ($0.name, modelURL, $0.name, computeUnits) })
+    }
+
+    func loadModels(_ models: [(name: String, url: URL, function: String?, units: MLComputeUnits)]) async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for (name, url, function, units) in models {
+                let task = state.withLock { state in
+                    if let existing = state.tasks[name] { return existing }
+                    let task = Task {
+                        let configuration = MLModelConfiguration()
+                        configuration.computeUnits = units
+                        configuration.functionName = function
+                        return LoadedModel(model: try await MLModel.load(contentsOf: url, configuration: configuration))
+                    }
+                    state.tasks[name] = task
+                    return task
+                }
+                group.addTask {
+                    do {
+                        _ = try await task.value
+                    } catch {
+                        self.state.withLock { state in
+                            if state.tasks[name] == task { state.tasks[name] = nil }
+                        }
+                        throw error
+                    }
+                }
+            }
+            try await group.waitForAll()
         }
     }
 
-    public func unload() {
-        state.withLock { $0.tasks.removeAll() }
+    public func unload(_ names: [String]? = nil) {
+        let released = state.withLock { state -> [Task<LoadedModel, any Error>] in
+            guard let names else {
+                state.capabilities.removeAll()
+                defer { state.tasks.removeAll() }
+                return Array(state.tasks.values)
+            }
+            return names.compactMap { state.tasks.removeValue(forKey: $0) }
+        }
+        guard !released.isEmpty else { return }
+        Task.detached(priority: .utility) { withExtendedLifetime(released) {} }
     }
 
     public var loadedFunctions: [String] {
         state.withLock { $0.tasks.keys.sorted() }
     }
 
-    private func model(_ name: String) async throws -> MLModel {
-        let task = state.withLock { state in
-            state.clock += 1
-            state.lastUse[name] = state.clock
-            if let existing = state.tasks[name] { return existing }
-            while state.tasks.count >= maxLoadedFunctions,
-                  let oldest = state.tasks.keys.min(by: { state.lastUse[$0, default: 0] < state.lastUse[$1, default: 0] }) {
-                state.tasks[oldest] = nil
+    private func selected(_ names: [String]?) throws -> [Manifest.Function] {
+        guard let names else { return functions }
+        return try names.map { name in
+            guard let function = functions.first(where: { $0.name == name }) else {
+                throw GemmbeddingsError.invalidAsset("no function \(name); the model has \(functions.map(\.name))")
             }
-            let modelURL = modelURL
-            let computeUnits = computeUnits
-            let task = Task {
-                let configuration = MLModelConfiguration()
-                configuration.computeUnits = computeUnits
-                configuration.functionName = name
-                return LoadedModel(model: try await MLModel.load(contentsOf: modelURL, configuration: configuration))
-            }
-            state.tasks[name] = task
-            return task
-        }
-        do {
-            return try await task.value.model
-        } catch {
-            state.withLock { state in
-                if state.tasks[name] == task { state.tasks[name] = nil }
-            }
-            throw error
+            return function
         }
     }
 
-    private func run(_ function: Manifest.Function, texts: [[Int32]]) async throws -> [[Float]] {
+    func model(_ name: String) async throws -> MLModel {
+        guard let task = state.withLock({ $0.tasks[name] }) else { throw GemmbeddingsError.notLoaded(name) }
+        return try await task.value.model
+    }
+
+    func encode(_ function: Manifest.Function, sequences: [Sequence]) async throws -> [[Float]] {
         let S = function.tokens
-        let texts = texts.map { Array($0.prefix(S)) }
+        let sequences = sequences.map { $0.prefix(S) }
         let model = try await model(function.name)
         let inputs = try Inputs(S: S, slots: function.slots)
         var offset = 0
         var segments: [(offset: Int, count: Int)] = []
-        for (slot, ids) in texts.enumerated() {
-            table.writeChannelsFirst(ids, to: inputs.embeds, offset: offset, stride: S)
-            (inputs.pool + slot * S + offset).update(repeating: Float16(1 / Float(ids.count)), count: ids.count)
-            for key in offset..<(offset + ids.count) {
-                (inputs.bias + key * S + offset).update(repeating: 0, count: ids.count)
+        for (slot, sequence) in sequences.enumerated() {
+            let count = sequence.count
+            var at = offset
+            for piece in sequence.pieces {
+                switch piece {
+                case .tokens(let ids):
+                    table.writeChannelsFirst(ids, to: inputs.embeds, offset: at, stride: S)
+                    at += ids.count
+                case .soft(let soft):
+                    soft.write(to: inputs.embeds, offset: at, stride: S)
+                    at += soft.count
+                }
             }
-            segments.append((offset, ids.count))
-            offset += ids.count
+            (inputs.pool + slot * S + offset).update(repeating: Float16(1 / Float(count)), count: count)
+            for key in offset..<(offset + count) {
+                (inputs.bias + key * S + offset).update(repeating: 0, count: count)
+            }
+            segments.append((offset, count))
+            offset += count
         }
         for position in offset..<S { inputs.bias[position * S + position] = 0 }
         table.writeChannelsFirst(
@@ -182,7 +212,7 @@ public final class Embedder: Sendable {
         guard let embedding = output.featureValue(for: "embedding")?.multiArrayValue,
               embedding.count == Self.nativeDimensions * function.slots
         else { throw GemmbeddingsError.predictionFailed("\(function.name) returned no [768, \(function.slots)] embedding") }
-        return Self.columns(of: embedding, count: texts.count)
+        return Self.columns(of: embedding, count: sequences.count)
     }
 
     private static func columns(of array: MLMultiArray, count: Int) -> [[Float]] {
@@ -199,7 +229,6 @@ public final class Embedder: Sendable {
     }
 }
 
-@available(iOS 18, macOS 15, *)
 struct Inputs {
     let S: Int
     let arrays: [String: MLMultiArray]
@@ -262,7 +291,6 @@ struct RopeTables: Sendable {
         (cosGlobal, sinGlobal, negSinGlobal) = tables(dimension: 512, theta: 1_000_000)
     }
 
-    @available(iOS 18, macOS 15, *)
     func write(_ segments: [(offset: Int, count: Int)], into inputs: Inputs) {
         let S = inputs.S
         func fill(_ cos: [Float16], _ sin: [Float16], _ negSin: [Float16], half: Int,
@@ -288,11 +316,76 @@ struct RopeTables: Sendable {
     }
 }
 
-@available(iOS 18, macOS 15, *)
-private struct LoadedFunctions {
+struct Sequence: Sendable {
+    enum Piece {
+        case tokens([Int32])
+        case soft(SoftTokens)
+    }
+
+    var pieces: [Piece]
+
+    init(tokens: [Int32]) {
+        pieces = [.tokens(tokens)]
+    }
+
+    init(pieces: [Piece]) {
+        self.pieces = pieces
+    }
+
+    var count: Int {
+        pieces.reduce(0) { total, piece in
+            switch piece {
+            case .tokens(let ids): total + ids.count
+            case .soft(let soft): total + soft.count
+            }
+        }
+    }
+
+    func prefix(_ limit: Int) -> Sequence {
+        var remaining = limit
+        var kept: [Piece] = []
+        for piece in pieces where remaining > 0 {
+            switch piece {
+            case .tokens(let ids):
+                kept.append(.tokens(Array(ids.prefix(remaining))))
+                remaining -= min(ids.count, remaining)
+            case .soft(let soft):
+                guard soft.count <= remaining else { return Sequence(pieces: kept) }
+                kept.append(piece)
+                remaining -= soft.count
+            }
+        }
+        return Sequence(pieces: kept)
+    }
+}
+
+struct SoftTokens: @unchecked Sendable {
+    let array: MLMultiArray
+    let count: Int
+
+    func write(to destination: UnsafeMutablePointer<Float16>, offset: Int, stride: Int) {
+        let channelStride = array.strides[2].intValue
+        let tokenStride = array.strides[1].intValue
+        let channels = array.shape[2].intValue
+        if array.dataType == .float16 {
+            let source = array.dataPointer.assumingMemoryBound(to: Float16.self)
+            for c in 0..<channels {
+                for i in 0..<count { destination[c * stride + offset + i] = source[c * channelStride + i * tokenStride] }
+            }
+        } else {
+            let source = array.dataPointer.assumingMemoryBound(to: Float.self)
+            for c in 0..<channels {
+                for i in 0..<count {
+                    destination[c * stride + offset + i] = Float16(source[c * channelStride + i * tokenStride])
+                }
+            }
+        }
+    }
+}
+
+struct LoadedFunctions {
     var tasks: [String: Task<LoadedModel, any Error>] = [:]
-    var lastUse: [String: Int] = [:]
-    var clock = 0
+    var capabilities: Set<Capability> = []
 }
 
 struct LoadedModel: @unchecked Sendable {

@@ -16,7 +16,6 @@ import Testing
     #expect(abs(norm - 1) < 1e-5)
 }
 
-@available(iOS 18, macOS 15, *)
 @Test func planAssignsShortestFunctionAndPacks() {
     let functions = [Manifest.Function(name: "embed_64", tokens: 64, slots: 4),
                      Manifest.Function(name: "embed_512", tokens: 512, slots: 16)]
@@ -25,4 +24,27 @@ import Testing
     #expect(jobs.map(\.indexes) == [[0, 1, 2, 3], [4, 5], [6], [7]])
     #expect(Embedder.plan([40, 30, 20], functions: functions).map(\.indexes) == [[0, 2], [1]])
     #expect(Embedder.plan([70] + [Int](repeating: 100, count: 6), functions: functions).map(\.indexes) == [[0, 1, 2, 3, 4], [5, 6]])
+}
+
+@Test func planUsesOnlyLoadedFunctions() throws {
+    let functions = [Manifest.Function(name: "embed_64", tokens: 64, slots: 4),
+                     Manifest.Function(name: "embed_512", tokens: 512, slots: 16)]
+    let jobs = try Embedder.plan([10, 300], functions: functions, loaded: ["embed_512"])
+    #expect(jobs.map(\.function.name) == ["embed_512"])
+    #expect(jobs[0].indexes == [0, 1])
+    #expect(throws: GemmbeddingsError.notLoaded("embed_512")) {
+        try Embedder.plan([10, 300], functions: functions, loaded: ["embed_64"])
+    }
+    #expect(throws: GemmbeddingsError.notLoaded("embed_64")) {
+        try Embedder.plan([10], functions: functions, loaded: [])
+    }
+}
+
+@Test func autoDetailPicksTheSmallestBudgetThatHoldsTheImage() {
+    #expect(ImageDetail.auto.tokens(width: 300, height: 300) == 70)
+    #expect(ImageDetail.auto.tokens(width: 640, height: 480) == 140)
+    #expect(ImageDetail.auto.tokens(width: 1000, height: 600) == 280)
+    #expect(ImageDetail.auto.tokens(width: 1179, height: 1000) == 560)
+    #expect(ImageDetail.auto.tokens(width: 4032, height: 3024) == 1120)
+    #expect(ImageDetail.standard.tokens(width: 4032, height: 3024) == 280)
 }

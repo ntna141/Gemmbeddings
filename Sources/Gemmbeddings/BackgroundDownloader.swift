@@ -2,7 +2,6 @@ import CryptoKit
 import Foundation
 import Synchronization
 
-@available(iOS 18, macOS 15, *)
 final class BackgroundDownloader: NSObject, URLSessionDownloadDelegate, Sendable {
     static let shared = BackgroundDownloader()
     static let identifier = ModelStore.backgroundSessionIdentifier

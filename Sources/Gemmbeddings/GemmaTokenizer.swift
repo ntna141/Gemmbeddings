@@ -2,21 +2,22 @@
 // licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0
 import Foundation
 
-public final class GemmaTokenizer: Sendable {
-    public let bosId: Int32
-    public let eosId: Int32
-    public let padId: Int32
+final class GemmaTokenizer: Sendable {
+    let bosId: Int32
+    let eosId: Int32
+    let padId: Int32
+    let maxTokenBytes: Int
 
     private let vocab: [[UInt8]: Int32]
     private let merges: [UInt64: (rank: Int32, id: Int32)]
     private let byteIds: [Int32]
     private let unkId: Int32
 
-    public convenience init(tokenizerJsonURL: URL) throws {
+    convenience init(tokenizerJsonURL: URL) throws {
         try self.init(data: Data(contentsOf: tokenizerJsonURL))
     }
 
-    public init(data: Data) throws {
+    init(data: Data) throws {
         var reader = TokenizerJSONReader(bytes: [UInt8](data))
         guard let (rawVocab, rawMerges) = reader.vocabAndMerges() else {
             throw GemmbeddingsError.invalidAsset("tokenizer.json is not a Gemma BPE tokenizer")
@@ -36,6 +37,7 @@ public final class GemmaTokenizer: Sendable {
             merges[Self.key(left, right)] = (Int32(rank), merged)
         }
         self.vocab = vocab
+        maxTokenBytes = max(vocab.keys.map(\.count).max() ?? 1, 4)
         self.merges = merges
         unkId = id("<unk>") ?? 3
         byteIds = (0..<256).map { id(String(format: "<0x%02X>", $0)) ?? id("<unk>") ?? 3 }
@@ -44,11 +46,18 @@ public final class GemmaTokenizer: Sendable {
         padId = pad
     }
 
-    public func encode(_ text: String, maxLength: Int) -> [Int32] {
-        [bosId] + tokenize(text).prefix(max(maxLength - 2, 0)) + [eosId]
+    func encode(_ text: String, maxLength: Int) -> [Int32] {
+        [bosId] + tokenize(text, limit: maxLength).prefix(max(maxLength - 2, 0)) + [eosId]
     }
 
-    public func tokenize(_ text: String) -> [Int32] {
+    func tokenize(_ text: String, limit: Int) -> [Int32] {
+        let (padded, overflowed) = limit.addingReportingOverflow(32)
+        let (bound, tooLarge) = padded.multipliedReportingOverflow(by: maxTokenBytes)
+        guard !overflowed, !tooLarge, text.utf8.count > bound else { return tokenize(text) }
+        return tokenize(String(decoding: text.utf8.prefix(bound), as: UTF8.self))
+    }
+
+    func tokenize(_ text: String) -> [Int32] {
         let space = vocab[Array("\u{2581}".utf8)] ?? unkId
         var ids: [Int32] = []
         for scalar in text.unicodeScalars {
