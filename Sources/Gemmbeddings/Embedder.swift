@@ -12,7 +12,6 @@ public final class Embedder: Sendable {
 
     let table: TokenTable
     let directory: URL
-    let modelURL: URL
     let computeUnits: MLComputeUnits
     let visionComputeUnits: MLComputeUnits
     let audioComputeUnits: MLComputeUnits
@@ -32,7 +31,6 @@ public final class Embedder: Sendable {
         self.functions = functions
         self.table = table
         self.directory = directory
-        modelURL = ModelStore.compiledURL(.text, in: directory)
         self.computeUnits = computeUnits
         self.visionComputeUnits = visionComputeUnits
         self.audioComputeUnits = audioComputeUnits
@@ -117,7 +115,13 @@ public final class Embedder: Sendable {
     }
 
     @concurrent public func load(_ names: [String]? = nil) async throws {
-        try await loadModels(try selected(names).map { ($0.name, modelURL, $0.name, computeUnits) })
+        try await loadModels(try selected(names).map { function in
+            let compiled = ModelStore.compiledURL(size: function.name, in: directory)
+            guard FileManager.default.fileExists(atPath: compiled.path) else {
+                throw GemmbeddingsError.notInstalled(function.name)
+            }
+            return (function.name, compiled, nil, computeUnits)
+        })
     }
 
     func loadModels(_ models: [(name: String, url: URL, function: String?, units: MLComputeUnits)]) async throws {

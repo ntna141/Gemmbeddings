@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import Gemmbeddings
 
@@ -54,6 +55,64 @@ struct ModelTests {
             let ids = tokenizer.encode(fixture.prompt.apply(to: fixture.text), maxLength: .max)
             #expect(ids == fixture.ids, "\(fixture.text.prefix(40))")
         }
+    }
+
+    @Test func eachSizeIsCompiledOnItsOwnAndSharesOneWeightsFile() async throws {
+        let directory = modelDirectory!
+        try await ModelStore.install(from: directory)
+        #expect(ModelStore.isInstalled(in: directory))
+        func fileNumber(_ url: URL) throws -> Int? {
+            try FileManager.default.attributesOfItem(atPath: url.path)[.systemFileNumber] as? Int
+        }
+        let weights = try #require(try fileNumber(directory.appendingPathComponent(ModelStore.weightsFile)))
+        let embedder = try await Embedder.load(from: directory)
+        #expect(embedder.functionNames.count == 8)
+        for name in embedder.functionNames {
+            let compiled = ModelStore.compiledURL(size: name, in: directory)
+            let program = try String(contentsOf: compiled.appendingPathComponent("model.mil"), encoding: .utf8)
+            #expect(program.components(separatedBy: "\n    func ").count == 2, "\(name)")
+            #expect(try fileNumber(compiled.appendingPathComponent("weights/weight.bin")) == weights, "\(name)")
+            #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(ModelStore.package(size: name)).path))
+        }
+    }
+
+    @Test func documentsCanLoadJustTheSizeTheyNeed() async throws {
+        for (tokens, size) in [(64, "embed_64"), (65, "embed_80"), (500, "embed_512"), (5000, "embed_1152")] {
+            let embedder = try await Embedder.load(from: modelDirectory!)
+            try await embedder.load(.documentsUpTo(tokens))
+            #expect(embedder.loadedFunctions == [size])
+        }
+    }
+
+    @Test func setUpPreparesWhatIsNamedAndIsRedoneAfterASystemUpdate() async throws {
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("gemmbeddings-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try FileManager.default.copyItem(at: modelDirectory!, to: copy)
+        let record = copy.appendingPathComponent(".gemmbeddings-prepared")
+        try? FileManager.default.removeItem(at: record)
+        let nowhere = URL(fileURLWithPath: "/nonexistent")
+        let uses: [Capability] = [.queries, .documentsUpTo(500)]
+        #expect(!ModelStore.isSetUp(uses, in: copy))
+
+        let steps = Mutex<[ModelStore.SetupStep]>([])
+        try await ModelStore.setUp(uses, from: nowhere, to: copy) { step in steps.withLock { $0.append(step) } }
+        #expect(steps.withLock { $0 } == [.preparing])
+        #expect(try String(contentsOf: record, encoding: .utf8).split(separator: "\n").dropFirst() == ["embed_512", "embed_64"])
+        #expect(ModelStore.isSetUp(uses, in: copy))
+        #expect(ModelStore.isSetUp([.queries], in: copy))
+        #expect(!ModelStore.isSetUp([.documents], in: copy))
+        #expect(!ModelStore.isSetUp([.queries, .audio], in: copy))
+
+        try await ModelStore.setUp([.documentsUpTo(70)], from: nowhere, to: copy)
+        #expect(ModelStore.isSetUp(uses + [.documentsUpTo(70)], in: copy))
+
+        let current = try String(contentsOf: record, encoding: .utf8)
+        try current.replacingOccurrences(of: ProcessInfo.processInfo.operatingSystemVersionString, with: "an older system")
+            .write(to: record, atomically: true, encoding: .utf8)
+        #expect(!ModelStore.isSetUp(uses, in: copy))
+        try await ModelStore.setUp(uses, from: nowhere, to: copy)
+        #expect(ModelStore.isSetUp(uses, in: copy))
+        #expect(!ModelStore.isSetUp([.documentsUpTo(70)], in: copy))
     }
 
     @Test func singleEmbeddingsMatchReference() async throws {
@@ -115,8 +174,22 @@ struct ModelTests {
     @Test func installVerifiesTheFolder() async throws {
         try await ModelStore.install(from: modelDirectory!)
         #expect(ModelStore.isInstalled(in: modelDirectory!))
-        let package = modelDirectory!.appendingPathComponent("GemmbeddingsText.mlpackage")
-        #expect(!FileManager.default.fileExists(atPath: package.path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: modelDirectory!.path).filter { $0.hasSuffix(".mlpackage") }.isEmpty)
+    }
+
+    @Test func installRefusesADamagedFile() async throws {
+        try await ModelStore.install(from: modelDirectory!)
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("gemmbeddings-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try FileManager.default.copyItem(at: modelDirectory!, to: copy)
+        try FileManager.default.removeItem(at: copy.appendingPathComponent(".gemmbeddings-verified"))
+        let tokenizer = copy.appendingPathComponent(ModelStore.tokenizerFile)
+        var bytes = try Data(contentsOf: tokenizer)
+        bytes[bytes.count / 2] ^= 0xFF
+        try bytes.write(to: tokenizer, options: .atomic)
+
+        await #expect(throws: GemmbeddingsError.self) { try await ModelStore.install(from: copy) }
+        #expect(!ModelStore.isInstalled(in: copy))
     }
 
     @Test func loadsOnlyWhatTheAppAsksFor() async throws {
@@ -209,14 +282,14 @@ struct ModelTests {
 
 let downloadURL = ProcessInfo.processInfo.environment["GEMMBEDDINGS_DOWNLOAD_URL"].flatMap(URL.init(string:))
 
-@Suite(.enabled(if: downloadURL != nil, "set GEMMBEDDINGS_DOWNLOAD_URL"))
+@Suite(.enabled(if: downloadURL != nil, "set GEMMBEDDINGS_DOWNLOAD_URL"), .serialized)
 struct DownloadTests {
     @Test func downloadsTheHostedModel() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("gemmbeddings-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         try await ModelStore.download(from: downloadURL!, to: directory)
         #expect(ModelStore.isInstalled(in: directory))
-        #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("GemmbeddingsText.mlpackage").path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasSuffix(".mlpackage") }.isEmpty)
         try await ModelStore.download(from: downloadURL!, to: directory)
 
         let embedder = try await Embedder.load(from: directory, dimensions: .d768)
@@ -226,5 +299,34 @@ struct DownloadTests {
             let vector = try await embedder.embed(.text(fixture.text, prompt: fixture.prompt))
             #expect(cosine(vector, reference) >= 0.998, "\(fixture.text.prefix(40))")
         }
+    }
+
+    @Test func setUpDownloadsOnlyWhatIsNamed() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("gemmbeddings-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let uses: [Capability] = [.queries, .documentsUpTo(500)]
+        #expect(!ModelStore.isSetUp(uses, in: directory))
+
+        let steps = Mutex<[ModelStore.SetupStep]>([])
+        try await ModelStore.setUp(uses, from: downloadURL!, to: directory) { step in steps.withLock { $0.append(step) } }
+        let seen = steps.withLock { $0 }
+        #expect(seen.last == .preparing)
+        #expect(seen.dropLast().last == .downloading(1))
+        #expect(ModelStore.isSetUp(uses, in: directory))
+        #expect(!ModelStore.isInstalled(in: directory))
+        let compiled = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasSuffix(".mlmodelc") }.sorted()
+        #expect(compiled == ["GemmbeddingsText.embed_512.mlmodelc", "GemmbeddingsText.embed_64.mlmodelc"])
+
+        let embedder = try await Embedder.load(from: directory)
+        try await embedder.load(.queries)
+        #expect(try await embedder.embed(.query("anything")).count == 512)
+        await #expect(throws: GemmbeddingsError.notInstalled("embed_80")) { try await embedder.load(["embed_80"]) }
+
+        let more = uses + [.documentsUpTo(70)]
+        #expect(!ModelStore.isSetUp(more, in: directory))
+        try await ModelStore.setUp(more, from: downloadURL!, to: directory)
+        #expect(ModelStore.isSetUp(more, in: directory))
+        #expect(FileManager.default.fileExists(atPath: ModelStore.compiledURL(size: "embed_80", in: directory).path))
+        try await ModelStore.setUp(more, from: URL(fileURLWithPath: "/nonexistent"), to: directory)
     }
 }

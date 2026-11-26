@@ -8,70 +8,81 @@ final class GemmaTokenizer: Sendable {
     let padId: Int32
     let maxTokenBytes: Int
 
-    private let vocab: [[UInt8]: Int32]
-    private let merges: [UInt64: (rank: Int32, id: Int32)]
-    private let byteIds: [Int32]
+    private let flat: Data
     private let unkId: Int32
+    private let spaceId: Int32
+    private let byteIds: [Int32]
+    private let scalarCount: Int
+    private let scalars: Int
+    private let starts: Int
+    private let merges: Int
+
+    private static let header = 4 + 9 * 4 + 256 * 4
 
     convenience init(url: URL) throws {
-        guard let data = try? Data(contentsOf: url) else {
+        guard let flat = try? Data(contentsOf: url, options: .alwaysMapped) else {
             throw GemmbeddingsError.invalidAsset("missing \(url.lastPathComponent)")
         }
-        try self.init(compressed: data)
+        try self.init(flat: flat)
     }
 
-    init(compressed: Data) throws {
-        guard let payload = try? (compressed as NSData).decompressed(using: .zlib) as Data,
-              let (tokens, pairs) = Self.read(payload)
-        else { throw GemmbeddingsError.invalidAsset("tokenizer.bin is not a Gemma BPE tokenizer") }
-        var vocab: [[UInt8]: Int32] = [:]
-        vocab.reserveCapacity(tokens.count)
-        for (id, token) in tokens.enumerated() { vocab[token] = Int32(id) }
-        func id(_ token: String) -> Int32? { vocab[Array(token.utf8)] }
-        guard let bos = id("<bos>"), let eos = id("<eos>"), let pad = id("<pad>") else {
-            throw GemmbeddingsError.invalidAsset("tokenizer.bin has no <bos>, <eos> or <pad>")
+    init(flat: Data) throws {
+        var fields: [Int32] = []
+        var bytes: [Int32] = []
+        let complete = flat.withUnsafeBytes { raw -> Bool in
+            guard raw.count >= Self.header, raw.prefix(4).elementsEqual("GTF2".utf8) else { return false }
+            func i32(_ offset: Int) -> Int32 { Int32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: Int32.self)) }
+            fields = (0..<9).map { i32(4 + $0 * 4) }
+            bytes = (0..<256).map { i32(40 + $0 * 4) }
+            guard fields.allSatisfy({ $0 >= 0 }) else { return false }
+            return raw.count == Self.header + Int(fields[6]) * 8 + (Int(fields[7]) + 1) * 4 + Int(fields[8]) * 12
         }
-        var merges: [UInt64: (rank: Int32, id: Int32)] = [:]
-        merges.reserveCapacity(pairs.count)
-        for (rank, pair) in pairs.enumerated() {
-            guard let merged = vocab[tokens[Int(pair.0)] + tokens[Int(pair.1)]] else { continue }
-            merges[Self.key(pair.0, pair.1)] = (Int32(rank), merged)
-        }
-        self.vocab = vocab
-        maxTokenBytes = max(tokens.map(\.count).max() ?? 1, 4)
-        self.merges = merges
-        unkId = id("<unk>") ?? 3
-        byteIds = (0..<256).map { id(String(format: "<0x%02X>", $0)) ?? id("<unk>") ?? 3 }
-        bosId = bos
-        eosId = eos
-        padId = pad
+        guard complete else { throw GemmbeddingsError.invalidAsset("the tokenizer file is not a Gemma tokenizer table") }
+        self.flat = flat
+        bosId = fields[0]
+        eosId = fields[1]
+        padId = fields[2]
+        unkId = fields[3]
+        spaceId = fields[4]
+        maxTokenBytes = Int(fields[5])
+        scalarCount = Int(fields[6])
+        byteIds = bytes
+        scalars = Self.header
+        starts = scalars + scalarCount * 8
+        merges = starts + (Int(fields[7]) + 1) * 4
     }
 
-    private static func read(_ data: Data) -> (tokens: [[UInt8]], pairs: [(Int32, Int32)])? {
-        data.withUnsafeBytes { raw -> (tokens: [[UInt8]], pairs: [(Int32, Int32)])? in
-            func u32(_ offset: Int) -> Int { Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))) }
-            guard raw.count >= 12, raw.prefix(4).elementsEqual("GTB1".utf8) else { return nil }
-            let vocabCount = u32(4), mergeCount = u32(8)
-            guard vocabCount > 0, vocabCount < Int(Int32.max), raw.count >= 12 + vocabCount else { return nil }
-            let lengths = raw[12..<(12 + vocabCount)]
-            var offset = 12 + vocabCount
-            let bytesEnd = offset + lengths.reduce(0) { $0 + Int($1) }
-            guard raw.count == bytesEnd + mergeCount * 8 else { return nil }
-            var tokens: [[UInt8]] = []
-            tokens.reserveCapacity(vocabCount)
-            for length in lengths {
-                tokens.append(Array(raw[offset..<(offset + Int(length))]))
-                offset += Int(length)
+    private func id(of scalar: Unicode.Scalar, in raw: UnsafeRawBufferPointer) -> Int32? {
+        var low = 0
+        var high = scalarCount
+        while low < high {
+            let middle = (low + high) / 2
+            let found = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: scalars + middle * 8, as: UInt32.self))
+            if found == scalar.value {
+                return Int32(littleEndian: raw.loadUnaligned(fromByteOffset: scalars + middle * 8 + 4, as: Int32.self))
             }
-            var pairs: [(Int32, Int32)] = []
-            pairs.reserveCapacity(mergeCount)
-            for index in 0..<mergeCount {
-                let left = u32(bytesEnd + index * 8), right = u32(bytesEnd + index * 8 + 4)
-                guard left < vocabCount, right < vocabCount else { return nil }
-                pairs.append((Int32(left), Int32(right)))
-            }
-            return (tokens, pairs)
+            if found < scalar.value { low = middle + 1 } else { high = middle }
         }
+        return nil
+    }
+
+    private func rule(_ left: Int32, _ right: Int32, in raw: UnsafeRawBufferPointer) -> (rank: Int32, id: Int32)? {
+        var low = Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: starts + Int(left) * 4, as: UInt32.self)))
+        var high = Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: starts + Int(left) * 4 + 4, as: UInt32.self)))
+        let wanted = UInt32(bitPattern: right)
+        while low < high {
+            let middle = (low + high) / 2
+            let entry = merges + middle * 12
+            let found = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: entry, as: UInt32.self))
+            if found == wanted {
+                return (
+                    Int32(littleEndian: raw.loadUnaligned(fromByteOffset: entry + 4, as: Int32.self)),
+                    Int32(littleEndian: raw.loadUnaligned(fromByteOffset: entry + 8, as: Int32.self))
+                )
+            }
+            if found < wanted { low = middle + 1 } else { high = middle }
+        }
+        return nil
     }
 
     func encode(_ text: String, maxLength: Int) -> [Int32] {
@@ -86,24 +97,22 @@ final class GemmaTokenizer: Sendable {
     }
 
     func tokenize(_ text: String) -> [Int32] {
-        let space = vocab[Array("\u{2581}".utf8)] ?? unkId
-        var ids: [Int32] = []
-        for scalar in text.unicodeScalars {
-            if scalar == " " {
-                ids.append(space)
-                continue
+        flat.withUnsafeBytes { raw in
+            var ids: [Int32] = []
+            for scalar in text.unicodeScalars {
+                if scalar == " " {
+                    ids.append(spaceId)
+                } else if let id = id(of: scalar, in: raw) {
+                    ids.append(id)
+                } else {
+                    for byte in String(scalar).utf8 { ids.append(byteIds[Int(byte)]) }
+                }
             }
-            let bytes = Array(String(scalar).utf8)
-            if let id = vocab[bytes] {
-                ids.append(id)
-            } else {
-                for byte in bytes { ids.append(byteIds[Int(byte)]) }
-            }
+            return merge(ids, in: raw)
         }
-        return merge(ids)
     }
 
-    private func merge(_ initial: [Int32]) -> [Int32] {
+    private func merge(_ initial: [Int32], in raw: UnsafeRawBufferPointer) -> [Int32] {
         let count = initial.count
         guard count > 1 else { return initial }
         var ids = initial
@@ -112,7 +121,7 @@ final class GemmaTokenizer: Sendable {
         var alive = [Bool](repeating: true, count: count)
         var heap = MergeHeap()
         for index in 0..<(count - 1) {
-            if let merge = merges[Self.key(ids[index], ids[index + 1])] {
+            if let merge = rule(ids[index], ids[index + 1], in: raw) {
                 heap.push(.init(rank: merge.rank, position: Int32(index), left: ids[index], right: ids[index + 1]))
             }
         }
@@ -120,18 +129,18 @@ final class GemmaTokenizer: Sendable {
             let position = Int(candidate.position)
             let right = next[position]
             guard alive[position], right < count, ids[position] == candidate.left, ids[right] == candidate.right,
-                let merge = merges[Self.key(candidate.left, candidate.right)]
+                let merge = rule(candidate.left, candidate.right, in: raw)
             else { continue }
             ids[position] = merge.id
             alive[right] = false
             next[position] = next[right]
             if next[right] < count { previous[next[right]] = position }
             let before = previous[position]
-            if before >= 0, let pair = merges[Self.key(ids[before], ids[position])] {
+            if before >= 0, let pair = rule(ids[before], ids[position], in: raw) {
                 heap.push(.init(rank: pair.rank, position: Int32(before), left: ids[before], right: ids[position]))
             }
             let after = next[position]
-            if after < count, let pair = merges[Self.key(ids[position], ids[after])] {
+            if after < count, let pair = rule(ids[position], ids[after], in: raw) {
                 heap.push(.init(rank: pair.rank, position: Int32(position), left: ids[position], right: ids[after]))
             }
         }
@@ -145,9 +154,6 @@ final class GemmaTokenizer: Sendable {
         return result
     }
 
-    private static func key(_ left: Int32, _ right: Int32) -> UInt64 {
-        UInt64(UInt32(bitPattern: left)) << 32 | UInt64(UInt32(bitPattern: right))
-    }
 }
 
 private struct MergeHeap {

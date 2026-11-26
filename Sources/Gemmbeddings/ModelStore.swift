@@ -39,12 +39,31 @@ struct Manifest: Codable, Sendable, Equatable {
         } catch {
             throw GemmbeddingsError.invalidAsset("unreadable \(url.lastPathComponent): \(error)")
         }
-        guard format == 1, !functions.isEmpty else {
+        guard format == 1 || format == 2, !functions.isEmpty else {
             throw GemmbeddingsError.invalidAsset("unsupported manifest format \(format)")
         }
     }
 
-    var totalSize: Int64 { files.reduce(0) { $0 + $1.size } }
+    var packages: [String] {
+        var found: [String] = []
+        for file in files {
+            let first = String(file.path.prefix { $0 != "/" })
+            if first.hasSuffix(".mlpackage"), !found.contains(first) { found.append(first) }
+        }
+        return found
+    }
+
+    var shared: [File] {
+        files.filter { !$0.path.contains(".mlpackage/") }
+    }
+
+    func files(in package: String) -> [File] {
+        files.filter { $0.path.hasPrefix(package + "/") }
+    }
+
+    func stamp(of package: String) -> String {
+        (files(in: package) + shared.filter { $0.path == ModelStore.weightsFile }).map(\.sha256).sorted().joined(separator: ",")
+    }
 }
 
 public enum ModelStore {
@@ -70,25 +89,125 @@ public enum ModelStore {
         }
     }
 
-    static let tokenizerFile = "tokenizer.bin"
+    static let tokenizerFile = "tokenizer.flat"
     static let tableFile = "embeddings.q8"
     static let positionsFile = "positions.bf16"
     static let melFile = "mel.f32"
+    static let weightsFile = "weight.bin"
+    private static let weightsInPackage = "Data/com.apple.CoreML/weights/weight.bin"
+    private static let weightsWhenCompiled = "weights/weight.bin"
 
     public typealias Progress = @Sendable (_ file: String, _ completed: Int64, _ total: Int64) -> Void
 
+    public enum SetupStep: Sendable, Equatable {
+        case downloading(Double)
+        case preparing
+    }
+
     public static func isInstalled(_ component: Component = .text, in root: URL) -> Bool {
+        isInstalled(component, packages: nil, in: root)
+    }
+
+    static func isInstalled(_ component: Component, packages wanted: [String]?, in root: URL) -> Bool {
         let directory = component.directory(in: root)
         guard let manifest = try? Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName)) else {
             return false
         }
         let manager = FileManager.default
-        let sizesMatch = manifest.files.filter { !$0.path.hasPrefix(component.package + ".mlpackage/") }.allSatisfy { file in
+        let sizesMatch = manifest.shared.allSatisfy { file in
             let url = directory.appendingPathComponent(file.path)
             return (try? manager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value == file.size
         }
         return sizesMatch && manager.fileExists(atPath: verifiedMarker(in: directory).path)
-            && compiledStamp(component, in: directory) == stamp(component, for: manifest)
+            && (wanted ?? manifest.packages).allSatisfy { compiledStamp($0, in: directory) == manifest.stamp(of: $0) }
+    }
+
+    public static func isSetUp(_ capabilities: [Capability], in directory: URL) -> Bool {
+        guard let needed = models(for: capabilities, in: directory),
+              components(for: capabilities).allSatisfy({ isInstalled($0, packages: packages($0, needed), in: directory) }),
+              let prepared = prepared(in: directory)
+        else { return false }
+        return needed.isSubset(of: prepared)
+    }
+
+    private static func packages(_ component: Component, _ models: Set<String>) -> [String]? {
+        component == .text ? models.subtracting([Embedder.visionModel, Embedder.audioModel]).sorted().map(package(size:)) : nil
+    }
+
+    @concurrent public static func setUp(
+        _ capabilities: [Capability], from root: URL, to directory: URL, session: URLSession? = nil,
+        progress: (@Sendable (SetupStep) -> Void)? = nil
+    ) async throws {
+        let sizes = Mutex([Component: (completed: Int64, total: Int64)]())
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            let models = models(for: capabilities, in: directory)
+            for component in components(for: capabilities) {
+                if component != .text || models != nil,
+                   isInstalled(component, packages: models.flatMap { packages(component, $0) }, in: directory) { continue }
+                group.addTask {
+                    try await download(component, functions: capabilities, from: root, to: directory, session: session) {
+                        _, completed, total in
+                        let fraction = sizes.withLock { sizes in
+                            sizes[component] = (completed, total)
+                            let total = sizes.values.reduce(0) { $0 + $1.total }
+                            return total > 0 ? Double(sizes.values.reduce(0) { $0 + $1.completed }) / Double(total) : 0
+                        }
+                        progress?(.downloading(fraction))
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+        progress?(.preparing)
+        let embedder = try await Embedder.load(from: directory)
+        for capability in capabilities {
+            try await embedder.load(capability)
+        }
+        let loaded = Set(embedder.loadedFunctions)
+        embedder.unload()
+        try record((prepared(in: directory) ?? []).union(loaded), in: directory)
+    }
+
+    private static let system = ProcessInfo.processInfo.operatingSystemVersionString
+
+    private static func preparedRecord(in directory: URL) -> URL {
+        directory.appendingPathComponent(".gemmbeddings-prepared")
+    }
+
+    private static func prepared(in directory: URL) -> Set<String>? {
+        guard let record = try? String(contentsOf: preparedRecord(in: directory), encoding: .utf8) else { return nil }
+        let lines = record.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        return lines.first == system ? Set(lines.dropFirst()) : nil
+    }
+
+    private static func record(_ models: Set<String>, in directory: URL) throws {
+        try ([system] + models.sorted()).joined(separator: "\n")
+            .write(to: preparedRecord(in: directory), atomically: true, encoding: .utf8)
+    }
+
+    private static func components(for capabilities: [Capability]) -> [Component] {
+        Component.allCases.filter { $0 == .text || capabilities.map(\.component).contains($0) }
+    }
+
+    private static func models(for capabilities: [Capability], in directory: URL) -> Set<String>? {
+        guard let manifest = try? Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName)) else { return nil }
+        return models(for: capabilities, in: manifest)
+    }
+
+    private static func models(for capabilities: [Capability], in manifest: Manifest) -> Set<String> {
+        let functions = manifest.functions.sorted { $0.tokens < $1.tokens }
+        var models = Set(capabilities.flatMap { Embedder.textFunctions(for: $0, among: functions) })
+        if capabilities.contains(.images) { models.insert(Embedder.visionModel) }
+        if capabilities.contains(.audio) { models.insert(Embedder.audioModel) }
+        return models
+    }
+
+    static func package(size name: String) -> String {
+        "\(Component.text.package).\(name).mlpackage"
+    }
+
+    private static func model(in package: String, of component: Component) -> String {
+        component == .text ? String(package.dropFirst(component.package.count + 1).dropLast(".mlpackage".count)) : component.rawValue
     }
 
     public static var backgroundSessionIdentifier: String {
@@ -99,6 +218,13 @@ public enum ModelStore {
         _ component: Component = .text, from root: URL, to rootDirectory: URL, session: URLSession? = nil,
         progress: Progress? = nil
     ) async throws {
+        try await download(component, functions: nil, from: root, to: rootDirectory, session: session, progress: progress)
+    }
+
+    @concurrent private static func download(
+        _ component: Component, functions capabilities: [Capability]?, from root: URL, to rootDirectory: URL,
+        session: URLSession?, progress: Progress?
+    ) async throws {
         let base = component.directory(in: root)
         let directory = component.directory(in: rootDirectory)
         let manager = FileManager.default
@@ -107,19 +233,30 @@ public enum ModelStore {
         let remote = try await fetch(base.appendingPathComponent(Manifest.fileName), session: session ?? .shared)
         defer { try? manager.removeItem(at: remote) }
         let manifest = try Manifest(contentsOf: remote)
-        if let local = try? Manifest(contentsOf: manifestURL), local == manifest, isInstalled(component, in: rootDirectory) { return }
-        try? manager.removeItem(at: verifiedMarker(in: directory))
+        let wanted =
+            if component == .text, let capabilities {
+                packages(.text, models(for: capabilities, in: manifest)) ?? manifest.packages
+            } else {
+                manifest.packages
+            }
+        let unchanged = (try? Manifest(contentsOf: manifestURL)) == manifest
+        if unchanged, isInstalled(component, packages: wanted, in: rootDirectory) { return }
+        if !unchanged { try? manager.removeItem(at: verifiedMarker(in: directory)) }
 
-        let written = Tally()
+        let needed = manifest.shared + wanted
+            .filter { !unchanged || compiledStamp($0, in: directory) != manifest.stamp(of: $0) }
+            .flatMap(manifest.files(in:))
+        let total = needed.reduce(0) { $0 + $1.size }
+        let written = Mutex([String: Int64]())
         @Sendable func report(_ path: String, _ bytes: Int64) {
-            let completed = written.bytes.withLock { written in
+            let completed = written.withLock { written in
                 written[path] = bytes
                 return written.values.reduce(0, +)
             }
-            progress?(path, completed, manifest.totalSize)
+            progress?(path, completed, total)
         }
         var missing: [Manifest.File] = []
-        for file in manifest.files {
+        for file in needed {
             let destination = directory.appendingPathComponent(file.path)
             if manager.fileExists(atPath: destination.path), try await checksum(of: destination) == file.sha256 {
                 report(file.path, file.size)
@@ -168,7 +305,8 @@ public enum ModelStore {
         if isInstalled(component, in: root) { return }
         let directory = component.directory(in: root)
         let manifest = try Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName))
-        for file in manifest.files {
+        let waiting = manifest.packages.filter { compiledStamp($0, in: directory) != manifest.stamp(of: $0) }
+        for file in manifest.shared + waiting.flatMap(manifest.files(in:)) {
             let actual = try await checksum(of: directory.appendingPathComponent(file.path))
             guard actual == file.sha256 else {
                 throw GemmbeddingsError.invalidAsset("\(file.path): checksum \(actual), expected \(file.sha256)")
@@ -181,63 +319,93 @@ public enum ModelStore {
     @concurrent public static func remove(_ component: Component = .text, from root: URL) async throws {
         let manager = FileManager.default
         let directory = component.directory(in: root)
-        var names = [component.package + ".mlmodelc", Manifest.fileName, verifiedMarker(in: directory).lastPathComponent]
-        if let manifest = try? Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName)) {
-            names += Set(manifest.files.map { String($0.path.split(separator: "/").first!) })
+        var names = [Manifest.fileName, verifiedMarker(in: directory).lastPathComponent]
+        names += ((try? manager.contentsOfDirectory(atPath: directory.path)) ?? []).filter {
+            $0.hasPrefix(component.package) && ($0.hasSuffix(".mlmodelc") || $0.hasSuffix(".mlpackage"))
         }
-        for name in names {
+        if let manifest = try? Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName)) {
+            names += manifest.shared.map { String($0.path.prefix { $0 != "/" }) }
+            if let prepared = prepared(in: root) {
+                try record(prepared.subtracting(manifest.packages.map { model(in: $0, of: component) }), in: root)
+            }
+        }
+        for name in Set(names) {
             let url = directory.appendingPathComponent(name)
             if manager.fileExists(atPath: url.path) { try manager.removeItem(at: url) }
         }
     }
 
     static func compiledURL(_ component: Component, in directory: URL) -> URL {
-        directory.appendingPathComponent(component.package + ".mlmodelc")
+        compiledURL(component.package + ".mlpackage", in: directory)
+    }
+
+    static func compiledURL(size name: String, in directory: URL) -> URL {
+        compiledURL(package(size: name), in: directory)
+    }
+
+    private static func compiledURL(_ package: String, in directory: URL) -> URL {
+        directory.appendingPathComponent(String(package.dropLast(".mlpackage".count)) + ".mlmodelc")
     }
 
     static func prepare(_ component: Component, directory: URL) async throws {
-        try await Compiler.shared.run(compiledURL(component, in: directory).standardizedFileURL) {
+        try await Compiler.shared.run(directory.standardizedFileURL) {
             try await compile(component, directory: directory)
         }
     }
 
     @concurrent private static func compile(_ component: Component, directory: URL) async throws {
         let manifest = try Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName))
-        let wanted = stamp(component, for: manifest)
-        if compiledStamp(component, in: directory) == wanted { return }
         let manager = FileManager.default
-        let package = component.package
-        let source = directory.appendingPathComponent(package + ".mlpackage")
-        guard manager.fileExists(atPath: source.path) else { throw GemmbeddingsError.notInstalled(component.rawValue) }
-        let temporary = try await MLModel.compileModel(at: source)
-        try wanted.write(to: temporary.appendingPathComponent(stampName), atomically: true, encoding: .utf8)
-        let staged = directory.appendingPathComponent("\(package).\(UUID().uuidString).mlmodelc")
-        do {
-            try manager.moveItem(at: temporary, to: staged)
-            let compiled = compiledURL(component, in: directory)
-            if manager.fileExists(atPath: compiled.path) { try manager.removeItem(at: compiled) }
-            try manager.moveItem(at: staged, to: compiled)
-        } catch {
-            try? manager.removeItem(at: temporary)
-            try? manager.removeItem(at: staged)
-            throw error
+        let weights = directory.appendingPathComponent(weightsFile)
+        let sharesWeights = manifest.shared.contains { $0.path == weightsFile }
+        for package in manifest.packages {
+            let wanted = manifest.stamp(of: package)
+            let source = directory.appendingPathComponent(package)
+            guard compiledStamp(package, in: directory) != wanted, manager.fileExists(atPath: source.path) else { continue }
+            if sharesWeights {
+                let inside = source.appendingPathComponent(weightsInPackage)
+                try manager.createDirectory(at: inside.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if manager.fileExists(atPath: inside.path) { try manager.removeItem(at: inside) }
+                try manager.linkItem(at: weights, to: inside)
+            }
+            let temporary = try await MLModel.compileModel(at: source)
+            let staged = directory.appendingPathComponent("\(UUID().uuidString).mlmodelc")
+            do {
+                try manager.moveItem(at: temporary, to: staged)
+                if sharesWeights {
+                    let copy = staged.appendingPathComponent(weightsWhenCompiled)
+                    try manager.removeItem(at: copy)
+                    try manager.linkItem(at: weights, to: copy)
+                }
+                try wanted.write(to: staged.appendingPathComponent(stampName), atomically: true, encoding: .utf8)
+                let compiled = compiledURL(package, in: directory)
+                if manager.fileExists(atPath: compiled.path) { try manager.removeItem(at: compiled) }
+                try manager.moveItem(at: staged, to: compiled)
+            } catch {
+                try? manager.removeItem(at: temporary)
+                try? manager.removeItem(at: staged)
+                throw error
+            }
+            let root = component == .text ? directory : directory.deletingLastPathComponent()
+            if let prepared = prepared(in: root) {
+                try record(prepared.subtracting([model(in: package, of: component)]), in: root)
+            }
         }
     }
 
     private static func finish(_ component: Component, directory: URL) {
         let manager = FileManager.default
         manager.createFile(atPath: verifiedMarker(in: directory).path, contents: Data())
-        try? manager.removeItem(at: directory.appendingPathComponent(component.package + ".mlpackage"))
+        for name in (try? manager.contentsOfDirectory(atPath: directory.path)) ?? []
+        where name.hasPrefix(component.package) && name.hasSuffix(".mlpackage") {
+            try? manager.removeItem(at: directory.appendingPathComponent(name))
+        }
     }
 
     private static let stampName = "gemmbeddings-manifest"
 
-    private static func stamp(_ component: Component, for manifest: Manifest) -> String {
-        manifest.files.filter { $0.path.hasPrefix(component.package + ".mlpackage/") }.map(\.sha256).sorted().joined(separator: ",")
-    }
-
-    private static func compiledStamp(_ component: Component, in directory: URL) -> String? {
-        try? String(contentsOf: compiledURL(component, in: directory).appendingPathComponent(stampName), encoding: .utf8)
+    private static func compiledStamp(_ package: String, in directory: URL) -> String? {
+        try? String(contentsOf: compiledURL(package, in: directory).appendingPathComponent(stampName), encoding: .utf8)
     }
 
     private static func verifiedMarker(in directory: URL) -> URL {
@@ -280,8 +448,4 @@ private actor Compiler {
         defer { running[key] = nil }
         try await task.value
     }
-}
-
-private final class Tally: Sendable {
-    let bytes = Mutex([String: Int64]())
 }

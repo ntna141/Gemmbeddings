@@ -31,11 +31,20 @@ public enum ImageDetail: Sendable, Hashable, CaseIterable {
     }
 }
 
-public enum Capability: Sendable, Hashable, CaseIterable {
+public enum Capability: Sendable, Hashable {
     case queries
     case documents
+    case documentsUpTo(Int)
     case images
     case audio
+
+    var component: ModelStore.Component {
+        switch self {
+        case .queries, .documents, .documentsUpTo: .text
+        case .images: .vision
+        case .audio: .audio
+        }
+    }
 }
 
 public enum Part: Sendable {
@@ -132,22 +141,27 @@ extension Embedder {
     }
 
     func textFunctions(for capability: Capability) -> [String] {
+        Self.textFunctions(for: capability, among: functions)
+    }
+
+    static func textFunctions(for capability: Capability, among functions: [Manifest.Function]) -> [String] {
+        func fitting(_ tokens: Int) -> String {
+            (functions.first { $0.tokens >= tokens } ?? functions.last!).name
+        }
         switch capability {
         case .queries:
             return [functions[0].name]
         case .documents:
             return functions.map(\.name)
+        case .documentsUpTo(let tokens):
+            return [fitting(tokens)]
         case .audio:
             let needed = [5, 10, 20, 30].map { seconds in
-                let tokens = AudioFeatures.tokens(frames: AudioFeatures.validFrames(samples: seconds * 16_000)) + 4
-                return (functions.first { $0.tokens >= tokens } ?? functions.last!).name
+                fitting(AudioFeatures.tokens(frames: AudioFeatures.validFrames(samples: seconds * 16_000)) + 4)
             }
             return Array(Set(needed)).sorted()
         case .images:
-            let needed = ImageDetail.budgets.map { tokens in
-                (functions.first { $0.tokens >= tokens + 4 } ?? functions.last!).name
-            }
-            return Array(Set(needed)).sorted()
+            return Array(Set(ImageDetail.budgets.map { fitting($0 + 4) })).sorted()
         }
     }
 
