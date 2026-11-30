@@ -365,25 +365,21 @@ struct VisionTests {
         }
     }
 
-    @Test func visionLoadsOnlyWhenAsked() async throws {
+    @Test func visionLoadsOnDemandAndCanBeUnloaded() async throws {
         try await ModelStore.install(.vision, from: modelDirectory!)
         let embedder = try await Embedder.load(from: modelDirectory!)
         let image = try ImageSource.image(at: try fixtureImageURL("tiny.png"))
-        #expect(!embedder.isLoaded(.images))
-        await #expect(throws: GemmbeddingsError.notLoaded("vision")) {
-            try await embedder.embed(.image(image))
-        }
-        try await embedder.load(.queries)
-        try await embedder.load(.images)
-        #expect(embedder.isLoaded(.images))
+        #expect(await !embedder.isLoaded(.images))
         _ = try await embedder.embed(.image(image))
+        #expect(await embedder.loadedFunctions.contains(Embedder.visionModel))
         _ = try await embedder.embed(.query("flower"))
-        embedder.unload(.images)
-        #expect(!embedder.isLoaded(.images))
-        #expect(embedder.loadedFunctions == [embedder.functions[0].name])
-        embedder.unload()
-        #expect(!embedder.isLoaded(.queries))
-        #expect(embedder.loadedFunctions.isEmpty)
+        #expect(await embedder.isLoaded(.queries))
+        await embedder.unload(.images)
+        #expect(await !embedder.isLoaded(.images))
+        #expect(await embedder.loadedFunctions == [embedder.functions[0].name])
+        await embedder.unload()
+        #expect(await !embedder.isLoaded(.queries))
+        #expect(await embedder.loadedFunctions.isEmpty)
     }
 }
 

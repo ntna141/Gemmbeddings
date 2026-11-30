@@ -1,7 +1,6 @@
 @preconcurrency import CoreML
 import CryptoKit
 import Foundation
-import Synchronization
 
 struct Manifest: Codable, Sendable, Equatable {
     struct Function: Codable, Sendable, Equatable {
@@ -138,33 +137,25 @@ public enum ModelStore {
         _ capabilities: [Capability], from root: URL, to directory: URL, session: URLSession? = nil,
         progress: (@Sendable (SetupStep) -> Void)? = nil
     ) async throws {
-        let sizes = Mutex([Component: (completed: Int64, total: Int64)]())
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            let models = models(for: capabilities, in: directory)
-            for component in components(for: capabilities) {
-                if component != .text || models != nil,
-                   isInstalled(component, packages: models.flatMap { packages(component, $0) }, in: directory) { continue }
-                group.addTask {
-                    try await download(component, functions: capabilities, from: root, to: directory, session: session) {
-                        _, completed, total in
-                        let fraction = sizes.withLock { sizes in
-                            sizes[component] = (completed, total)
-                            let total = sizes.values.reduce(0) { $0 + $1.total }
-                            return total > 0 ? Double(sizes.values.reduce(0) { $0 + $1.completed }) / Double(total) : 0
-                        }
-                        progress?(.downloading(fraction))
-                    }
-                }
+        let models = models(for: capabilities, in: directory)
+        let pending = components(for: capabilities).filter { component in
+            !(component != .text || models != nil)
+                || !isInstalled(component, packages: models.flatMap { packages(component, $0) }, in: directory)
+        }
+        for (index, component) in pending.enumerated() {
+            try await download(component, functions: capabilities, from: root, to: directory, session: session) {
+                _, completed, total in
+                let part = total > 0 ? Double(completed) / Double(total) : 0
+                progress?(.downloading((Double(index) + part) / Double(pending.count)))
             }
-            try await group.waitForAll()
         }
         progress?(.preparing)
         let embedder = try await Embedder.load(from: directory)
         for capability in capabilities {
             try await embedder.load(capability)
         }
-        let loaded = Set(embedder.loadedFunctions)
-        embedder.unload()
+        let loaded = Set(await embedder.loadedFunctions)
+        await embedder.unload()
         try record((prepared(in: directory) ?? []).union(loaded), in: directory)
     }
 
@@ -218,12 +209,26 @@ public enum ModelStore {
         _ component: Component = .text, from root: URL, to rootDirectory: URL, session: URLSession? = nil,
         progress: Progress? = nil
     ) async throws {
-        try await download(component, functions: nil, from: root, to: rootDirectory, session: session, progress: progress)
+        try await download(component, functions: nil, from: root, to: rootDirectory, session: session) { file, completed, total in
+            progress?(file, completed, total)
+        }
     }
 
     @concurrent private static func download(
         _ component: Component, functions capabilities: [Capability]?, from root: URL, to rootDirectory: URL,
-        session: URLSession?, progress: Progress?
+        session: URLSession?, progress: (@Sendable (String, Int64, Int64) async -> Void)?
+    ) async throws {
+        let directory = component.directory(in: rootDirectory)
+        try await DirectoryGate.downloads.run(directory.standardizedFileURL) {
+            try await performDownload(
+                component, functions: capabilities, from: root, to: rootDirectory, session: session, progress: progress
+            )
+        }
+    }
+
+    @concurrent private static func performDownload(
+        _ component: Component, functions capabilities: [Capability]?, from root: URL, to rootDirectory: URL,
+        session: URLSession?, progress: (@Sendable (String, Int64, Int64) async -> Void)?
     ) async throws {
         let base = component.directory(in: root)
         let directory = component.directory(in: rootDirectory)
@@ -247,19 +252,12 @@ public enum ModelStore {
             .filter { !unchanged || compiledStamp($0, in: directory) != manifest.stamp(of: $0) }
             .flatMap(manifest.files(in:))
         let total = needed.reduce(0) { $0 + $1.size }
-        let written = Mutex([String: Int64]())
-        @Sendable func report(_ path: String, _ bytes: Int64) {
-            let completed = written.withLock { written in
-                written[path] = bytes
-                return written.values.reduce(0, +)
-            }
-            progress?(path, completed, total)
-        }
+        let tracker = FileProgress(total: total, report: progress)
         var missing: [Manifest.File] = []
         for file in needed {
             let destination = directory.appendingPathComponent(file.path)
             if manager.fileExists(atPath: destination.path), try await checksum(of: destination) == file.sha256 {
-                report(file.path, file.size)
+                await tracker.update(file.path, bytes: file.size)
             } else {
                 missing.append(file)
             }
@@ -272,11 +270,12 @@ public enum ModelStore {
                         if let session {
                             try await fetch(url, session: session)
                         } else {
-                            try await BackgroundDownloader.shared.file(at: url) { report(file.path, $0) }
+                            try await BackgroundDownloader.shared.file(at: url) { await tracker.update(file.path, bytes: $0) }
                         }
                     defer { try? FileManager.default.removeItem(at: temporary) }
                     let actual = try await checksum(of: temporary)
                     guard actual == file.sha256 else {
+                        try? FileManager.default.removeItem(at: BackgroundDownloader.stagingURL(for: url))
                         throw GemmbeddingsError.downloadFailed("\(file.path): checksum \(actual), expected \(file.sha256)")
                     }
                     let destination = directory.appendingPathComponent(file.path)
@@ -284,7 +283,7 @@ public enum ModelStore {
                     try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
                     if manager.fileExists(atPath: destination.path) { try manager.removeItem(at: destination) }
                     try manager.moveItem(at: temporary, to: destination)
-                    report(file.path, file.size)
+                    await tracker.update(file.path, bytes: file.size)
                 }
             }
             try await group.waitForAll()
@@ -348,7 +347,7 @@ public enum ModelStore {
     }
 
     static func prepare(_ component: Component, directory: URL) async throws {
-        try await Compiler.shared.run(directory.standardizedFileURL) {
+        try await DirectoryGate.compiles.run(directory.standardizedFileURL) {
             try await compile(component, directory: directory)
         }
     }
@@ -437,15 +436,34 @@ public enum ModelStore {
     }
 }
 
-private actor Compiler {
-    static let shared = Compiler()
+private actor DirectoryGate {
+    static let downloads = DirectoryGate()
+    static let compiles = DirectoryGate()
     private var running: [URL: Task<Void, any Error>] = [:]
 
     func run(_ key: URL, _ work: @escaping @Sendable () async throws -> Void) async throws {
-        if let task = running[key] { return try await task.value }
+        while let task = running[key] {
+            _ = try? await task.value
+        }
         let task = Task { try await work() }
         running[key] = task
         defer { running[key] = nil }
         try await task.value
+    }
+}
+
+private actor FileProgress {
+    private var written: [String: Int64] = [:]
+    private let total: Int64
+    private let report: (@Sendable (String, Int64, Int64) async -> Void)?
+
+    init(total: Int64, report: (@Sendable (String, Int64, Int64) async -> Void)?) {
+        self.total = total
+        self.report = report
+    }
+
+    func update(_ path: String, bytes: Int64) async {
+        written[path] = bytes
+        await report?(path, written.values.reduce(0, +), total)
     }
 }

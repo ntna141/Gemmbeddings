@@ -80,7 +80,7 @@ struct ModelTests {
         for (tokens, size) in [(64, "embed_64"), (65, "embed_80"), (500, "embed_512"), (5000, "embed_1152")] {
             let embedder = try await Embedder.load(from: modelDirectory!)
             try await embedder.load(.documentsUpTo(tokens))
-            #expect(embedder.loadedFunctions == [size])
+            #expect(await embedder.loadedFunctions == [size])
         }
     }
 
@@ -192,42 +192,34 @@ struct ModelTests {
         #expect(!ModelStore.isInstalled(in: copy))
     }
 
-    @Test func loadsOnlyWhatTheAppAsksFor() async throws {
+    @Test func loadsOnDemandAndCanBeUnloaded() async throws {
         let embedder = try await Embedder.load(from: modelDirectory!)
         let (short, long) = (embedder.functions[0].name, embedder.functions.last!.name)
-        #expect(embedder.loadedFunctions.isEmpty)
-        await #expect(throws: GemmbeddingsError.notLoaded(short)) { try await embedder.embed(.query("dentist invoice")) }
+        #expect(await embedder.loadedFunctions.isEmpty)
 
-        try await embedder.load([short])
-        #expect(embedder.loadedFunctions == [short])
         let query = try await embedder.embed(.query("dentist invoice"))
+        #expect(await embedder.loadedFunctions == [short])
+
         let document = String(repeating: "invoice line item ", count: 400)
-        await #expect(throws: GemmbeddingsError.notLoaded(long)) { try await embedder.embed(.document(document)) }
-        #expect(embedder.loadedFunctions == [short])
-
-        try await embedder.load([long])
-        embedder.unload([short])
-        #expect(embedder.loadedFunctions == [long])
-        #expect(cosine(try await embedder.embed(.query("dentist invoice")), query) >= 0.9995)
         _ = try await embedder.embed(.document(document))
+        #expect(await embedder.loadedFunctions.contains(long))
 
-        embedder.unload()
-        #expect(embedder.loadedFunctions.isEmpty)
+        await embedder.unload([short])
+        #expect(await !embedder.loadedFunctions.contains(short))
+        #expect(cosine(try await embedder.embed(.query("dentist invoice")), query) >= 0.9995)
+
+        await embedder.unload()
+        #expect(await embedder.loadedFunctions.isEmpty)
     }
 
-    @Test func longQueriesAreCutToTheLoadedSize() async throws {
+    @Test func longQueriesAreCutToAvailableSize() async throws {
         let embedder = try await Embedder.load(from: modelDirectory!)
         let short = "receipt from the dentist in march"
-        let long = String(repeating: "find the note where I wrote down the wifi password for the cabin ", count: 10)
-        await #expect(throws: GemmbeddingsError.notLoaded(embedder.functions[0].name)) { try await embedder.willTruncate(.query(short)) }
-        try await embedder.load(.queries)
+        let huge = String(repeating: "find the note where I wrote down the wifi password for the cabin ", count: 250)
         #expect(try await embedder.willTruncate(.query(short)) == false)
-        #expect(try await embedder.willTruncate(.query(long)))
-        let vector = try await embedder.embed(.query(long))
+        #expect(try await embedder.willTruncate(.query(huge)))
+        let vector = try await embedder.embed(.query(huge))
         #expect(vector.count == embedder.dimensions.rawValue)
-        try await embedder.load(.documents)
-        #expect(try await embedder.willTruncate(.query(long)) == false)
-        #expect(cosine(try await embedder.embed(.query(long)), vector) < 0.9999)
     }
 
     @Test func boundedTokenizingMatchesFullTokenizing() async throws {

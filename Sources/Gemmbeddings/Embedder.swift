@@ -1,30 +1,34 @@
 @preconcurrency import CoreML
 import Foundation
-import Synchronization
 
-public final class Embedder: Sendable {
+public actor Embedder {
     static let nativeDimensions = 768
 
-    public let dimensions: Dimensions
-    let tokenizer: GemmaTokenizer
-    let functions: [Manifest.Function]
-    public var maxTokens: Int { functions.last!.tokens }
+    public nonisolated let dimensions: Dimensions
+    nonisolated let tokenizer: GemmaTokenizer
+    nonisolated let functions: [Manifest.Function]
+    public nonisolated var maxTokens: Int { functions.last!.tokens }
 
-    let table: TokenTable
-    let directory: URL
-    let computeUnits: MLComputeUnits
-    let visionComputeUnits: MLComputeUnits
-    let audioComputeUnits: MLComputeUnits
-    let rope: RopeTables
-    let maxPreparationMemory: Int
-    let state = Mutex(LoadedFunctions())
-    let vision = Mutex<VisionAssets?>(nil)
-    let audio = Mutex<AudioAssets?>(nil)
+    nonisolated let table: TokenTable
+    nonisolated let directory: URL
+    nonisolated let computeUnits: MLComputeUnits
+    nonisolated let visionComputeUnits: MLComputeUnits
+    nonisolated let audioComputeUnits: MLComputeUnits
+    nonisolated let rope: RopeTables
+    nonisolated let maxPreparationMemory: Int
+    nonisolated let idleUnload: Duration?
+
+    private var tasks: [String: Task<LoadedModel, any Error>] = [:]
+    private var idleTimer: Task<Void, Never>?
+    private nonisolated let pressure: MemoryPressure?
+    var vision: VisionAssets?
+    var audio: AudioAssets?
 
     private init(
         dimensions: Dimensions, tokenizer: GemmaTokenizer, functions: [Manifest.Function], table: TokenTable,
         directory: URL, computeUnits: MLComputeUnits, visionComputeUnits: MLComputeUnits,
-        audioComputeUnits: MLComputeUnits, maxPreparationMemory: Int
+        audioComputeUnits: MLComputeUnits, maxPreparationMemory: Int, idleUnload: Duration?,
+        unloadOnMemoryPressure: Bool
     ) {
         self.dimensions = dimensions
         self.tokenizer = tokenizer
@@ -35,13 +39,25 @@ public final class Embedder: Sendable {
         self.visionComputeUnits = visionComputeUnits
         self.audioComputeUnits = audioComputeUnits
         self.maxPreparationMemory = maxPreparationMemory
+        self.idleUnload = idleUnload
         rope = RopeTables(maxPosition: functions.last!.tokens)
+        let watcher = unloadOnMemoryPressure ? MemoryPressure() : nil
+        pressure = watcher
+        if let watcher {
+            watcher.start { [weak self] in
+                Task { await self?.unload() }
+            }
+        }
+    }
+
+    deinit {
+        idleTimer?.cancel()
     }
 
     @concurrent public static func load(
         from directory: URL, dimensions: Dimensions = .d512, computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
         visionComputeUnits: MLComputeUnits = .cpuAndGPU, audioComputeUnits: MLComputeUnits = .cpuAndNeuralEngine,
-        maxPreparationMemory: Int = 512 << 20
+        maxPreparationMemory: Int = 512 << 20, idleUnload: Duration? = nil, unloadOnMemoryPressure: Bool = true
     ) async throws -> Embedder {
         try await ModelStore.prepare(.text, directory: directory)
         let manifest = try Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName))
@@ -50,14 +66,15 @@ public final class Embedder: Sendable {
         return Embedder(
             dimensions: dimensions, tokenizer: tokenizer, functions: manifest.functions.sorted { $0.tokens < $1.tokens },
             table: table, directory: directory, computeUnits: computeUnits, visionComputeUnits: visionComputeUnits,
-            audioComputeUnits: audioComputeUnits, maxPreparationMemory: maxPreparationMemory)
+            audioComputeUnits: audioComputeUnits, maxPreparationMemory: maxPreparationMemory, idleUnload: idleUnload,
+            unloadOnMemoryPressure: unloadOnMemoryPressure)
     }
 
     @concurrent public func embed(_ input: Input) async throws -> [Float] {
         try await single(Item(input))
     }
 
-    public func embeddings(_ inputs: [Input]) -> Embeddings {
+    public nonisolated func embeddings(_ inputs: [Input]) -> Embeddings {
         embeddings(items: inputs.map(Item.init))
     }
 
@@ -66,7 +83,7 @@ public final class Embedder: Sendable {
     }
 
     @concurrent public func willTruncate(_ input: Input) async throws -> Bool {
-        let limit = try limit(for: input.truncation, loaded: Set(loadedFunctions))
+        let limit = try limit(for: input.truncation, available: installedFunctions)
         return try tokens(in: Item(input), upTo: limit + 1) > limit
     }
 
@@ -74,21 +91,27 @@ public final class Embedder: Sendable {
         try ImageSource.pageCount(at: url)
     }
 
-    public var functionNames: [String] { functions.map(\.name) }
+    public nonisolated var functionNames: [String] { functions.map(\.name) }
 
-    public var largestLoadedSize: Int? { try? largestLoaded(Set(loadedFunctions)) }
+    public var largestLoadedSize: Int? { try? largestAvailable(Set(loadedFunctions)) }
+
+    nonisolated var installedFunctions: Set<String> {
+        Set(functions.map(\.name).filter {
+            FileManager.default.fileExists(atPath: ModelStore.compiledURL(size: $0, in: directory).path)
+        })
+    }
 
     struct Job: Equatable {
         let function: Manifest.Function
         let indexes: [Int]
     }
 
-    static func plan(_ counts: [Int], functions all: [Manifest.Function], loaded: Set<String>) throws -> [Job] {
-        let functions = all.filter { loaded.contains($0.name) }
+    static func plan(_ counts: [Int], functions all: [Manifest.Function], available: Set<String>) throws -> [Job] {
+        let functions = all.filter { available.contains($0.name) }
         for count in counts {
             let needed = all.first { count <= $0.tokens } ?? all.last!
             guard functions.contains(where: { $0.tokens >= needed.tokens }) else {
-                throw GemmbeddingsError.notLoaded(needed.name)
+                throw GemmbeddingsError.notInstalled(needed.name)
             }
         }
         return plan(counts, functions: functions)
@@ -115,62 +138,36 @@ public final class Embedder: Sendable {
     }
 
     @concurrent public func load(_ names: [String]? = nil) async throws {
-        try await loadModels(try selected(names).map { function in
-            let compiled = ModelStore.compiledURL(size: function.name, in: directory)
-            guard FileManager.default.fileExists(atPath: compiled.path) else {
-                throw GemmbeddingsError.notInstalled(function.name)
-            }
-            return (function.name, compiled, nil, computeUnits)
-        })
-    }
-
-    func loadModels(_ models: [(name: String, url: URL, function: String?, units: MLComputeUnits)]) async throws {
+        let functions = try selected(names)
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for (name, url, function, units) in models {
-                let task = state.withLock { state in
-                    if let existing = state.tasks[name] { return existing }
-                    let task = Task {
-                        let configuration = MLModelConfiguration()
-                        configuration.computeUnits = units
-                        configuration.functionName = function
-                        return LoadedModel(model: try await MLModel.load(contentsOf: url, configuration: configuration))
-                    }
-                    state.tasks[name] = task
-                    return task
-                }
-                group.addTask {
-                    do {
-                        _ = try await task.value
-                    } catch {
-                        self.state.withLock { state in
-                            if state.tasks[name] == task { state.tasks[name] = nil }
-                        }
-                        throw error
-                    }
-                }
+            for function in functions {
+                group.addTask { _ = try await self.model(function.name) }
             }
             try await group.waitForAll()
         }
     }
 
     public func unload(_ names: [String]? = nil) {
-        let released = state.withLock { state -> [Task<LoadedModel, any Error>] in
-            guard let names else {
-                state.capabilities.removeAll()
-                defer { state.tasks.removeAll() }
-                return Array(state.tasks.values)
-            }
-            return names.compactMap { state.tasks.removeValue(forKey: $0) }
+        let released: [Task<LoadedModel, any Error>]
+        if let names {
+            released = names.compactMap { tasks.removeValue(forKey: $0) }
+        } else {
+            released = Array(tasks.values)
+            tasks.removeAll()
+        }
+        if tasks.isEmpty {
+            idleTimer?.cancel()
+            idleTimer = nil
         }
         guard !released.isEmpty else { return }
         Task.detached(priority: .utility) { withExtendedLifetime(released) {} }
     }
 
     public var loadedFunctions: [String] {
-        state.withLock { $0.tasks.keys.sorted() }
+        tasks.keys.sorted()
     }
 
-    private func selected(_ names: [String]?) throws -> [Manifest.Function] {
+    private nonisolated func selected(_ names: [String]?) throws -> [Manifest.Function] {
         guard let names else { return functions }
         return try names.map { name in
             guard let function = functions.first(where: { $0.name == name }) else {
@@ -181,11 +178,60 @@ public final class Embedder: Sendable {
     }
 
     func model(_ name: String) async throws -> MLModel {
-        guard let task = state.withLock({ $0.tasks[name] }) else { throw GemmbeddingsError.notLoaded(name) }
-        return try await task.value.model
+        touch()
+        let task: Task<LoadedModel, any Error>
+        if let existing = tasks[name] {
+            task = existing
+        } else {
+            let (url, units) = try await location(of: name)
+            if let existing = tasks[name] {
+                task = existing
+            } else {
+                let created = Task {
+                    let configuration = MLModelConfiguration()
+                    configuration.computeUnits = units
+                    return LoadedModel(model: try await MLModel.load(contentsOf: url, configuration: configuration))
+                }
+                tasks[name] = created
+                task = created
+            }
+        }
+        do {
+            let loaded = try await task.value.model
+            touch()
+            return loaded
+        } catch {
+            if tasks[name] == task { tasks[name] = nil }
+            throw error
+        }
     }
 
-    func encode(_ function: Manifest.Function, sequences: [Sequence]) async throws -> [[Float]] {
+    private func location(of name: String) async throws -> (URL, MLComputeUnits) {
+        if name == Self.visionModel { return (try await visionAssets().modelURL, visionComputeUnits) }
+        if name == Self.audioModel { return (try await audioAssets().modelURL, audioComputeUnits) }
+        let compiled = ModelStore.compiledURL(size: name, in: directory)
+        guard FileManager.default.fileExists(atPath: compiled.path) else {
+            throw GemmbeddingsError.notInstalled(name)
+        }
+        return (compiled, computeUnits)
+    }
+
+    private func touch() {
+        idleTimer?.cancel()
+        idleTimer = nil
+        guard let idleUnload, !tasks.isEmpty else { return }
+        idleTimer = Task(priority: .utility) { [weak self, idleUnload] in
+            try? await Task.sleep(for: idleUnload)
+            await self?.unloadIfExpired()
+        }
+    }
+
+    private func unloadIfExpired() {
+        guard !Task.isCancelled else { return }
+        unload()
+    }
+
+    nonisolated func encode(_ function: Manifest.Function, sequences: [Sequence]) async throws -> [[Float]] {
         let S = function.tokens
         let sequences = sequences.map { $0.prefix(S) }
         let model = try await model(function.name)
@@ -393,9 +439,23 @@ struct SoftTokens: @unchecked Sendable {
     }
 }
 
-struct LoadedFunctions {
-    var tasks: [String: Task<LoadedModel, any Error>] = [:]
-    var capabilities: Set<Capability> = []
+private final class MemoryPressure: @unchecked Sendable {
+    private let source: any DispatchSourceMemoryPressure
+
+    init() {
+        source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical], queue: .global(qos: .utility)
+        )
+    }
+
+    func start(_ handler: @escaping @Sendable () -> Void) {
+        source.setEventHandler(handler: handler)
+        source.resume()
+    }
+
+    deinit {
+        source.cancel()
+    }
 }
 
 struct LoadedModel: @unchecked Sendable {

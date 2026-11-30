@@ -26,17 +26,17 @@ import Testing
     #expect(Embedder.plan([70] + [Int](repeating: 100, count: 6), functions: functions).map(\.indexes) == [[0, 1, 2, 3, 4], [5, 6]])
 }
 
-@Test func planUsesOnlyLoadedFunctions() throws {
+@Test func planUsesOnlyAvailableFunctions() throws {
     let functions = [Manifest.Function(name: "embed_64", tokens: 64, slots: 4),
                      Manifest.Function(name: "embed_512", tokens: 512, slots: 16)]
-    let jobs = try Embedder.plan([10, 300], functions: functions, loaded: ["embed_512"])
+    let jobs = try Embedder.plan([10, 300], functions: functions, available: ["embed_512"])
     #expect(jobs.map(\.function.name) == ["embed_512"])
     #expect(jobs[0].indexes == [0, 1])
-    #expect(throws: GemmbeddingsError.notLoaded("embed_512")) {
-        try Embedder.plan([10, 300], functions: functions, loaded: ["embed_64"])
+    #expect(throws: GemmbeddingsError.notInstalled("embed_512")) {
+        try Embedder.plan([10, 300], functions: functions, available: ["embed_64"])
     }
-    #expect(throws: GemmbeddingsError.notLoaded("embed_64")) {
-        try Embedder.plan([10], functions: functions, loaded: [])
+    #expect(throws: GemmbeddingsError.notInstalled("embed_64")) {
+        try Embedder.plan([10], functions: functions, available: [])
     }
 }
 

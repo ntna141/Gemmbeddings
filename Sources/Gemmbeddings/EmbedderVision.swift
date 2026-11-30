@@ -112,35 +112,28 @@ extension Embedder {
     static let audioFrames = 3000
 
     @concurrent public func load(_ capability: Capability) async throws {
-        if capability == .images {
-            let assets = try await visionAssets()
-            try await loadModels([(Self.visionModel, assets.modelURL, nil, visionComputeUnits)])
-        }
-        if capability == .audio {
-            let assets = try await audioAssets()
-            try await loadModels([(Self.audioModel, assets.modelURL, nil, audioComputeUnits)])
-        }
+        if capability == .images { _ = try await model(Self.visionModel) }
+        if capability == .audio { _ = try await model(Self.audioModel) }
         try await load(textFunctions(for: capability))
-        state.withLock { _ = $0.capabilities.insert(capability) }
     }
 
     public func unload(_ capability: Capability) {
-        let remaining = state.withLock { state in
-            state.capabilities.remove(capability)
-            return state.capabilities
-        }
-        let kept = Set(remaining.flatMap(textFunctions(for:)))
-        var names = textFunctions(for: capability).filter { !kept.contains($0) }
-        if capability == .images { names.append(Self.visionModel) }
-        if capability == .audio { names.append(Self.audioModel) }
-        unload(names)
+        unload(requiredModels(for: capability))
     }
 
     public func isLoaded(_ capability: Capability) -> Bool {
-        state.withLock { $0.capabilities.contains(capability) }
+        let loaded = Set(loadedFunctions)
+        return requiredModels(for: capability).allSatisfy { loaded.contains($0) }
     }
 
-    func textFunctions(for capability: Capability) -> [String] {
+    private nonisolated func requiredModels(for capability: Capability) -> [String] {
+        var names = textFunctions(for: capability)
+        if capability == .images { names.append(Self.visionModel) }
+        if capability == .audio { names.append(Self.audioModel) }
+        return names
+    }
+
+    nonisolated func textFunctions(for capability: Capability) -> [String] {
         Self.textFunctions(for: capability, among: functions)
     }
 
@@ -166,7 +159,7 @@ extension Embedder {
     }
 
     func audioAssets() async throws -> AudioAssets {
-        if let assets = audio.withLock({ $0 }) { return assets }
+        if let assets = audio { return assets }
         guard ModelStore.isInstalled(.audio, in: directory) else { throw GemmbeddingsError.notInstalled("audio") }
         let folder = ModelStore.Component.audio.directory(in: directory)
         try await ModelStore.prepare(.audio, directory: folder)
@@ -175,12 +168,12 @@ extension Embedder {
         let assets = AudioAssets(
             modelURL: ModelStore.compiledURL(.audio, in: folder), frames: frames,
             filters: try MelFilters(url: folder.appendingPathComponent(ModelStore.melFile)))
-        audio.withLock { $0 = assets }
+        audio = assets
         return assets
     }
 
     func visionAssets() async throws -> VisionAssets {
-        if let assets = vision.withLock({ $0 }) { return assets }
+        if let assets = vision { return assets }
         guard ModelStore.isInstalled(.vision, in: directory) else { throw GemmbeddingsError.notInstalled("vision") }
         let folder = ModelStore.Component.vision.directory(in: directory)
         try await ModelStore.prepare(.vision, directory: folder)
@@ -191,7 +184,7 @@ extension Embedder {
         let assets = VisionAssets(
             modelURL: ModelStore.compiledURL(.vision, in: folder), budgets: budgets,
             positions: try PositionTable(url: folder.appendingPathComponent(ModelStore.positionsFile), rows: rows))
-        vision.withLock { $0 = assets }
+        vision = assets
         return assets
     }
 }

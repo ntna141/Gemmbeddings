@@ -66,17 +66,16 @@ struct AudioTests {
         #expect(try await embedder.embed(.audio(samples: samples, sampleRate: 16_000)) == original)
     }
 
-    @Test func audioLoadsOnlyWhenAsked() async throws {
+    @Test func audioLoadsOnDemandAndCanBeUnloaded() async throws {
         try await ModelStore.install(.audio, from: modelDirectory!)
         let embedder = try await Embedder.load(from: modelDirectory!)
         let url = try fixtureAudioURL("weather.wav")
-        await #expect(throws: GemmbeddingsError.notLoaded("audio")) { try await embedder.embed(.audio(url)) }
-        try await embedder.load(.audio)
-        #expect(embedder.isLoaded(.audio))
+        #expect(await !embedder.isLoaded(.audio))
         _ = try await embedder.embed(.audio(url))
-        embedder.unload(.audio)
-        #expect(!embedder.isLoaded(.audio))
-        #expect(embedder.loadedFunctions.isEmpty)
+        #expect(await embedder.loadedFunctions.contains(Embedder.audioModel))
+        await embedder.unload(.audio)
+        #expect(await !embedder.isLoaded(.audio))
+        #expect(await embedder.loadedFunctions.isEmpty)
     }
 
     @Test func audioTiming() async throws {

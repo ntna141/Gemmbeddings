@@ -2,7 +2,6 @@
 @preconcurrency import CoreML
 import Foundation
 import ImageIO
-import Synchronization
 
 public enum Truncation: Sendable, Hashable {
     case toLoadedSize
@@ -154,19 +153,15 @@ private struct Progress {
     var failed = false
 }
 
-private final class Collected: Sendable {
-    let results = Mutex<[Int: Result<[Float], any Error>]>([:])
-}
-
 extension Embedder {
     static let textCallsInFlight = 4
     static let preparedAhead = 4
 
-    func embeddings(items: [Item]) -> Embeddings {
+    nonisolated func embeddings(items: [Item]) -> Embeddings {
         embeddings { items }
     }
 
-    func embeddings(items makeItems: @escaping @Sendable () throws -> [Item]) -> Embeddings {
+    nonisolated func embeddings(items makeItems: @escaping @Sendable () throws -> [Item]) -> Embeddings {
         let stream = AsyncThrowingStream<Embedding, any Error> { continuation in
             let task = Task {
                 do {
@@ -182,12 +177,10 @@ extension Embedder {
     }
 
     @concurrent func single(_ item: Item) async throws -> [Float] {
-        let collected = Collected()
-        try await run([item]) { embedding in collected.results.withLock { $0[embedding.index] = embedding.result } }
-        guard let result = collected.results.withLock({ $0[0] }) else {
-            throw GemmbeddingsError.predictionFailed("the input produced no result")
+        for try await embedding in embeddings(items: [item]) {
+            return try embedding.result.get()
         }
-        return try result.get()
+        throw GemmbeddingsError.predictionFailed("the input produced no result")
     }
 
     @concurrent func run(_ items: [Item], emit: @escaping @Sendable (Embedding) -> Void) async throws {
@@ -198,7 +191,7 @@ extension Embedder {
         let visionModel = needsVision ? LoadedModel(model: try await model(Self.visionModel)) : nil
         let audio = needsAudio ? try await audioAssets() : nil
         let audioModel = needsAudio ? LoadedModel(model: try await model(Self.audioModel)) : nil
-        let loaded = Set(loadedFunctions)
+        let available = installedFunctions
         let cap = maxPreparationMemory
         let parallel = max(1, ProcessInfo.processInfo.activeProcessorCount - 1)
 
@@ -209,7 +202,7 @@ extension Embedder {
         for (index, item) in items.enumerated() {
             if item.media.isEmpty {
                 do {
-                    ready.append((index, try sequence(for: item, soft: [], loaded: loaded)))
+                    ready.append((index, try sequence(for: item, soft: [], available: available)))
                 } catch let error as GemmbeddingsError where error.isPerItem {
                     rejected += 1
                     emit(Embedding(index: index, result: .failure(error)))
@@ -294,7 +287,7 @@ extension Embedder {
                 }
 
                 if textJobs.isEmpty, !ready.isEmpty, textRunning < Self.textCallsInFlight {
-                    let jobs = try Self.plan(ready.map(\.sequence.count), functions: functions, loaded: loaded)
+                    let jobs = try Self.plan(ready.map(\.sequence.count), functions: functions, available: available)
                     textJobs = jobs.map { job in (job.function, job.indexes.map { ready[$0] }) }
                     ready.removeAll()
                 }
@@ -342,7 +335,7 @@ extension Embedder {
                         let soft = progress[item].soft.map { $0! }
                         progress[item].soft = []
                         do {
-                            ready.append((item, try sequence(for: items[item], soft: soft, loaded: loaded)))
+                            ready.append((item, try sequence(for: items[item], soft: soft, available: available)))
                         } catch let error as GemmbeddingsError where error.isPerItem {
                             finished += 1
                             emit(Embedding(index: item, result: .failure(error)))
@@ -359,12 +352,12 @@ extension Embedder {
         }
     }
 
-    func limit(for truncation: Truncation, loaded: Set<String>) throws -> Int {
-        truncation == .toLoadedSize ? try largestLoaded(loaded) : maxTokens
+    nonisolated func limit(for truncation: Truncation, available: Set<String>) throws -> Int {
+        truncation == .toLoadedSize ? try largestAvailable(available) : maxTokens
     }
 
-    func sequence(for item: Item, soft: [SoftTokens], loaded: Set<String>) throws -> Sequence {
-        let limit = try limit(for: item.truncation, loaded: loaded)
+    nonisolated func sequence(for item: Item, soft: [SoftTokens], available: Set<String>) throws -> Sequence {
+        let limit = try limit(for: item.truncation, available: available)
         if soft.isEmpty, item.elements.count == 1, case .text(let text) = item.elements[0] {
             var ids = tokenizer.encode(item.prompt.apply(to: text), maxLength: limit + 1)
             if ids.count > limit {
@@ -399,7 +392,7 @@ extension Embedder {
         return try fitted(full, limit: limit)
     }
 
-    func tokens(in item: Item, upTo bound: Int = .max) throws -> Int {
+    nonisolated func tokens(in item: Item, upTo bound: Int = .max) throws -> Int {
         let count = { (text: String) in self.tokenizer.tokenize(text, limit: bound).count }
         if item.elements.count == 1, case .text(let text) = item.elements[0] {
             return count(item.prompt.apply(to: text)) + 2
@@ -436,14 +429,14 @@ extension Embedder {
         return total
     }
 
-    func largestLoaded(_ loaded: Set<String>) throws -> Int {
-        guard let largest = functions.last(where: { loaded.contains($0.name) }) else {
-            throw GemmbeddingsError.notLoaded(functions[0].name)
+    nonisolated func largestAvailable(_ available: Set<String>) throws -> Int {
+        guard let largest = functions.last(where: { available.contains($0.name) }) else {
+            throw GemmbeddingsError.notInstalled(functions[0].name)
         }
         return largest.tokens
     }
 
-    private func fitted(_ sequence: Sequence, limit: Int) throws -> Sequence {
+    private nonisolated func fitted(_ sequence: Sequence, limit: Int) throws -> Sequence {
         var excess = sequence.count - limit
         guard excess > 0 else { return sequence }
         var pieces = sequence.pieces
