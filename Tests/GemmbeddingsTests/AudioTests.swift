@@ -23,7 +23,7 @@ func fixtureAudioURL(_ name: String) throws -> URL {
 struct AudioTests {
     @Test func logMelMatchesReference() async throws {
         let embedder = try await VisionShared.shared.full()
-        let assets = try await embedder.audioAssets()
+        let assets = try await embedder.audioResource().1
         let samples = try AudioInput.file(try fixtureAudioURL("weather.wav")).decode()
         let (values, frames) = AudioFeatures.logMel(samples, filters: assets.filters)
         let reference = try Data(contentsOf: try fixtureAudioURL("weather.mel.f32")).withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }

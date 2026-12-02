@@ -154,7 +154,7 @@ private struct Progress {
 }
 
 extension Embedder {
-    static let textCallsInFlight = 4
+    static let textCallsInFlight = 2
     static let preparedAhead = 4
 
     nonisolated func embeddings(items: [Item]) -> Embeddings {
@@ -185,13 +185,27 @@ extension Embedder {
 
     @concurrent func run(_ items: [Item], emit: @escaping @Sendable (Embedding) -> Void) async throws {
         guard !items.isEmpty else { return }
+        await beginUse()
+        do {
+            try await runActive(items, emit: emit)
+            await endUse()
+        } catch {
+            await endUse()
+            throw error
+        }
+    }
+
+    @concurrent private func runActive(_ items: [Item], emit: @escaping @Sendable (Embedding) -> Void) async throws {
         let needsVision = items.contains { $0.media.contains { if case .image = $0 { true } else { false } } }
         let needsAudio = items.contains { $0.media.contains { if case .audio = $0 { true } else { false } } }
-        let assets = needsVision ? try await visionAssets() : nil
-        let visionModel = needsVision ? LoadedModel(model: try await model(Self.visionModel)) : nil
-        let audio = needsAudio ? try await audioAssets() : nil
-        let audioModel = needsAudio ? LoadedModel(model: try await model(Self.audioModel)) : nil
+        let visionLoaded = needsVision ? try await visionResource() : nil
+        let visionModel = visionLoaded?.0
+        let assets = visionLoaded?.1
+        let audioLoaded = needsAudio ? try await audioResource() : nil
+        let audioModel = audioLoaded?.0
+        let audio = audioLoaded?.1
         let available = installedFunctions
+        let maxImageBudget = maxImageBudget(for: available)
         let cap = maxPreparationMemory
         let parallel = max(1, ProcessInfo.processInfo.activeProcessorCount - 1)
 
@@ -233,7 +247,7 @@ extension Embedder {
                         continue
                     }
                     let source = items[item].media[image]
-                    let cost = Self.cost(of: source, detail: items[item].detail)
+                    let cost = Self.cost(of: source, detail: items[item].detail, maxImageBudget: maxImageBudget)
                     guard preparing == 0 || preparingBytes + inputsBytes + cost.preparing + cost.inputs <= cap else { break }
                     nextImage += 1
                     preparing += 1
@@ -245,7 +259,7 @@ extension Embedder {
                             try Task.checkCancellation()
                             let inputs: Prepared = try autoreleasepool {
                                 switch source {
-                                case .image(let image): .vision(try Self.prepare(image, detail: detail, assets: assets!))
+                                case .image(let image): .vision(try Self.prepare(image, detail: detail, maxBudget: maxImageBudget, assets: assets!))
                                 case .audio(let clip): .audio(try Self.prepare(clip, assets: audio!))
                                 }
                             }
@@ -409,11 +423,13 @@ extension Embedder {
                     total += count(prefix)
                     prefix = ""
                 }
-                guard let (width, height) = source.pixelSize() else {
+                guard let (width, height) = source.pixelSize(), width > 0, height > 0 else {
                     throw GemmbeddingsError.invalidAsset("could not read image size")
                 }
+                let maxImageBudget = maxImageBudget(for: installedFunctions)
                 let target = VisionInputs.targetSize(
-                    height: height, width: width, tokens: item.detail.tokens(width: width, height: height))
+                    height: height, width: width,
+                    tokens: item.detail.tokens(width: width, height: height, maxBudget: maxImageBudget))
                 let side = VisionInputs.patch * VisionInputs.pool
                 total += 2 + (target.height / side) * (target.width / side)
             case .audio(let clip):
@@ -427,6 +443,10 @@ extension Embedder {
         }
         if !prefix.isEmpty { total += count(prefix) }
         return total
+    }
+
+    nonisolated func maxImageBudget(for available: Set<String>) -> Int? {
+        (try? largestAvailable(available)).map { $0 - Self.mediaTokenOverhead }
     }
 
     nonisolated func largestAvailable(_ available: Set<String>) throws -> Int {
@@ -453,10 +473,10 @@ extension Embedder {
         return Sequence(pieces: pieces + [eos])
     }
 
-    private static func cost(of media: Media, detail: ImageDetail) -> Cost {
+    private static func cost(of media: Media, detail: ImageDetail, maxImageBudget: Int?) -> Cost {
         guard case .image(let source) = media else { return Cost(preparing: 8 << 20, inputs: 2 << 20) }
         let (width, height) = source.pixelSize() ?? (4096, 4096)
-        let tokens = detail.tokens(width: width, height: height)
+        let tokens = detail.tokens(width: width, height: height, maxBudget: maxImageBudget)
         let target = VisionInputs.targetSize(height: height, width: width, tokens: tokens)
         let patches = tokens * 9
         return Cost(
@@ -464,9 +484,9 @@ extension Embedder {
             inputs: patches * 768 * 2 * 2 + patches * 64 * 2 * 2 + tokens * patches * 2 + patches * 2)
     }
 
-    static func prepare(_ source: ImageInput, detail: ImageDetail, assets: VisionAssets) throws -> VisionInputs {
+    static func prepare(_ source: ImageInput, detail: ImageDetail, maxBudget: Int? = nil, assets: VisionAssets) throws -> VisionInputs {
         let image = try source.decode()
-        let tokens = detail.tokens(width: image.width, height: image.height)
+        let tokens = detail.tokens(width: image.width, height: image.height, maxBudget: maxBudget)
         guard assets.budgets.contains(tokens) else {
             throw GemmbeddingsError.invalidAsset("vision model has no \(tokens)-token budget")
         }

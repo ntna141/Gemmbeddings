@@ -24,10 +24,12 @@ public enum ImageDetail: Sendable, Hashable, CaseIterable {
         }
     }
 
-    public func tokens(width: Int, height: Int) -> Int {
+    public func tokens(width: Int, height: Int, maxBudget: Int? = nil) -> Int {
         if let tokens { return tokens }
         let pixels = width * height
-        return Self.budgets.first { $0 * 9 * 16 * 16 >= pixels } ?? Self.budgets.last!
+        let allowed = maxBudget.map { cap in Self.budgets.filter { $0 <= cap } } ?? Self.budgets
+        let candidates = allowed.isEmpty ? [Self.budgets[0]] : allowed
+        return candidates.first { $0 * 9 * 16 * 16 >= pixels } ?? candidates.last!
     }
 }
 
@@ -36,12 +38,13 @@ public enum Capability: Sendable, Hashable {
     case documents
     case documentsUpTo(Int)
     case images
+    case imagesUpTo(ImageDetail)
     case audio
 
     var component: ModelStore.Component {
         switch self {
         case .queries, .documents, .documentsUpTo: .text
-        case .images: .vision
+        case .images, .imagesUpTo: .vision
         case .audio: .audio
         }
     }
@@ -84,6 +87,7 @@ enum ImageInput: Sendable {
         case .pdfPage(let url, let index, let pixels):
             guard let document = CGPDFDocument(url as CFURL), let page = document.page(at: index + 1) else { return nil }
             let box = page.getBoxRect(.cropBox)
+            guard box.width > 0, box.height > 0 else { return nil }
             let scale = (Double(pixels) / Double(box.width * box.height)).squareRoot()
             return (max(Int((box.width * scale).rounded()), 1), max(Int((box.height * scale).rounded()), 1))
         }
@@ -112,9 +116,7 @@ extension Embedder {
     static let audioFrames = 3000
 
     @concurrent public func load(_ capability: Capability) async throws {
-        if capability == .images { _ = try await model(Self.visionModel) }
-        if capability == .audio { _ = try await model(Self.audioModel) }
-        try await load(textFunctions(for: capability))
+        try await load(requiredModels(for: capability))
     }
 
     public func unload(_ capability: Capability) {
@@ -127,19 +129,24 @@ extension Embedder {
     }
 
     private nonisolated func requiredModels(for capability: Capability) -> [String] {
-        var names = textFunctions(for: capability)
-        if capability == .images { names.append(Self.visionModel) }
-        if capability == .audio { names.append(Self.audioModel) }
+        var names = Self.textFunctions(for: capability, among: functions, installed: installedFunctions)
+        switch capability {
+        case .images, .imagesUpTo: names.append(Self.visionModel)
+        case .audio: names.append(Self.audioModel)
+        case .queries, .documents, .documentsUpTo: break
+        }
         return names
     }
 
-    nonisolated func textFunctions(for capability: Capability) -> [String] {
-        Self.textFunctions(for: capability, among: functions)
-    }
-
-    static func textFunctions(for capability: Capability, among functions: [Manifest.Function]) -> [String] {
+    static func textFunctions(
+        for capability: Capability, among functions: [Manifest.Function], installed: Set<String>? = nil
+    ) -> [String] {
         func fitting(_ tokens: Int) -> String {
-            (functions.first { $0.tokens >= tokens } ?? functions.last!).name
+            if let installed,
+               let existing = functions.first(where: { installed.contains($0.name) && $0.tokens >= tokens }) {
+                return existing.name
+            }
+            return (functions.first { $0.tokens >= tokens } ?? functions.last!).name
         }
         switch capability {
         case .queries:
@@ -150,30 +157,29 @@ extension Embedder {
             return [fitting(tokens)]
         case .audio:
             let needed = [5, 10, 20, 30].map { seconds in
-                fitting(AudioFeatures.tokens(frames: AudioFeatures.validFrames(samples: seconds * 16_000)) + 4)
+                fitting(AudioFeatures.tokens(frames: AudioFeatures.validFrames(samples: seconds * 16_000)) + Self.mediaTokenOverhead)
             }
             return Array(Set(needed)).sorted()
         case .images:
-            return Array(Set(ImageDetail.budgets.map { fitting($0 + 4) })).sorted()
+            return Array(Set(ImageDetail.budgets.map { fitting($0 + Self.mediaTokenOverhead) })).sorted()
+        case .imagesUpTo(let detail):
+            let budget = detail.tokens ?? ImageDetail.budgets.last!
+            return [fitting(budget + Self.mediaTokenOverhead)]
         }
     }
 
-    func audioAssets() async throws -> AudioAssets {
-        if let assets = audio { return assets }
+    static func loadAudioAssets(in directory: URL) async throws -> AudioAssets {
         guard ModelStore.isInstalled(.audio, in: directory) else { throw GemmbeddingsError.notInstalled("audio") }
         let folder = ModelStore.Component.audio.directory(in: directory)
         try await ModelStore.prepare(.audio, directory: folder)
         let manifest = try Manifest(contentsOf: folder.appendingPathComponent(Manifest.fileName))
         guard let frames = manifest.frames else { throw GemmbeddingsError.invalidAsset("audio manifest has no frames") }
-        let assets = AudioAssets(
+        return AudioAssets(
             modelURL: ModelStore.compiledURL(.audio, in: folder), frames: frames,
             filters: try MelFilters(url: folder.appendingPathComponent(ModelStore.melFile)))
-        audio = assets
-        return assets
     }
 
-    func visionAssets() async throws -> VisionAssets {
-        if let assets = vision { return assets }
+    static func loadVisionAssets(in directory: URL) async throws -> VisionAssets {
         guard ModelStore.isInstalled(.vision, in: directory) else { throw GemmbeddingsError.notInstalled("vision") }
         let folder = ModelStore.Component.vision.directory(in: directory)
         try await ModelStore.prepare(.vision, directory: folder)
@@ -181,10 +187,8 @@ extension Embedder {
         guard let rows = manifest.positionRows, let budgets = manifest.budgets else {
             throw GemmbeddingsError.invalidAsset("vision manifest has no positionRows or budgets")
         }
-        let assets = VisionAssets(
+        return VisionAssets(
             modelURL: ModelStore.compiledURL(.vision, in: folder), budgets: budgets,
             positions: try PositionTable(url: folder.appendingPathComponent(ModelStore.positionsFile), rows: rows))
-        vision = assets
-        return assets
     }
 }

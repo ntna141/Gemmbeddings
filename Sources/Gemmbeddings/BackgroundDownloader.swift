@@ -1,22 +1,29 @@
-import CryptoKit
 import Foundation
 
 actor BackgroundDownloader {
     static let shared = BackgroundDownloader()
     static let identifier = ModelStore.backgroundSessionIdentifier
 
-    fileprivate enum Event: Sendable {
+    enum Event: Sendable {
         case failed(Int, any Error)
-        case progress(URL, Int64)
+        case progress(Int, Int64)
         case completed(Int, URL, Data?, (any Error)?)
         case eventsFinished
     }
 
+    private struct Download {
+        let url: URL
+        var task: URLSessionTask
+        var waiters: [UUID: CheckedContinuation<URL, any Error>]
+        var progress: [UUID: @Sendable (Int64) async -> Void]
+    }
+
     private let delegate: Delegate
     private var session: URLSession?
-    private var tasks: [URL: Task<URL, any Error>] = [:]
-    private var continuations: [URL: CheckedContinuation<URL, any Error>] = [:]
-    private var progress: [URL: @Sendable (Int64) async -> Void] = [:]
+    private var downloads: [Int: Download] = [:]
+    private var byURL: [URL: Int] = [:]
+    private var finished: [URL: URL] = [:]
+    private var cancelled: Set<Int> = []
     private var resumeData: [URL: Data] = [:]
     private var failures: [Int: any Error] = [:]
     private var eventsCompletion: (@Sendable () -> Void)?
@@ -42,47 +49,72 @@ actor BackgroundDownloader {
     }
 
     func file(at url: URL, progress handler: @escaping @Sendable (Int64) async -> Void) async throws -> URL {
-        progress[url] = handler
-        let download = tasks[url] ?? startDownload(for: url)
-        let staged = try await download.value
-        return try Self.deliver(staged)
-    }
-
-    private func startDownload(for url: URL) -> Task<URL, any Error> {
-        let task = Task { [weak self] () throws -> URL in
-            guard let self else { throw CancellationError() }
-            return try await self.download(url)
+        try Task.checkCancellation()
+        if let staged = claimFinished(for: url) {
+            return try Self.deliver(staged, count: 1)[0]
         }
-        tasks[url] = task
-        return task
-    }
-
-    private func download(_ url: URL) async throws -> URL {
-        defer {
-            tasks[url] = nil
-            progress[url] = nil
-        }
+        let id = UUID()
         let session = ensureSession()
         let existing = await session.allTasks
-        let staged = Self.stagingURL(for: url)
-        if FileManager.default.fileExists(atPath: staged.path) {
-            return staged
+        try Task.checkCancellation()
+        if let staged = claimFinished(for: url) {
+            return try Self.deliver(staged, count: 1)[0]
         }
-        return try await withCheckedThrowingContinuation { continuation in
-            continuations[url] = continuation
-            let task: URLSessionTask
-            if let running = existing.first(where: {
-                Self.url(of: $0) == url && ($0.state == .running || $0.state == .suspended)
-            }) {
-                task = running
-            } else if let data = resumeData.removeValue(forKey: url) {
-                task = session.downloadTask(withResumeData: data)
-            } else {
-                task = session.downloadTask(with: url)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if let taskID = byURL[url], var download = downloads[taskID] {
+                    download.waiters[id] = continuation
+                    download.progress[id] = handler
+                    downloads[taskID] = download
+                    return
+                }
+                let task: URLSessionTask
+                if let running = existing.first(where: {
+                    Self.url(of: $0) == url && ($0.state == .running || $0.state == .suspended)
+                        && downloads[$0.taskIdentifier] == nil
+                }) {
+                    task = running
+                } else if let data = resumeData.removeValue(forKey: url) {
+                    task = session.downloadTask(withResumeData: data)
+                } else {
+                    task = session.downloadTask(with: url)
+                }
+                task.taskDescription = url.absoluteString
+                let taskID = task.taskIdentifier
+                downloads[taskID] = Download(url: url, task: task, waiters: [id: continuation], progress: [id: handler])
+                byURL[url] = taskID
+                task.resume()
             }
-            task.taskDescription = url.absoluteString
-            task.resume()
+        } onCancel: {
+            Task { await self.cancel(id: id, for: url) }
         }
+    }
+
+    private func claimFinished(for url: URL) -> URL? {
+        guard let staged = finished.removeValue(forKey: url),
+              FileManager.default.fileExists(atPath: staged.path)
+        else { return nil }
+        return staged
+    }
+
+    private func cancel(id: UUID, for url: URL) {
+        guard let taskID = byURL[url], var download = downloads[taskID],
+              let continuation = download.waiters.removeValue(forKey: id)
+        else { return }
+        download.progress.removeValue(forKey: id)
+        if download.waiters.isEmpty {
+            downloads.removeValue(forKey: taskID)
+            byURL.removeValue(forKey: url)
+            cancelled.insert(taskID)
+            download.task.cancel()
+        } else {
+            downloads[taskID] = download
+        }
+        continuation.resume(throwing: CancellationError())
     }
 
     nonisolated func handleEvents(forSession identifier: String, completionHandler: @escaping @Sendable () -> Void) -> Bool {
@@ -96,24 +128,56 @@ actor BackgroundDownloader {
         _ = ensureSession()
     }
 
-    private func handle(_ event: Event) async {
+    func handle(_ event: Event) async {
         switch event {
         case .failed(let taskID, let error):
             failures[taskID] = error
-        case .progress(let url, let bytes):
-            await progress[url]?(bytes)
+        case .progress(let taskID, let bytes):
+            guard let handlers = downloads[taskID]?.progress.values else { return }
+            for handler in handlers {
+                await handler(bytes)
+            }
         case .completed(let taskID, let url, let resume, let error):
-            if let resume { resumeData[url] = resume }
-            let continuation = continuations.removeValue(forKey: url)
+            let wasCancelled = cancelled.remove(taskID) != nil
             let failure = failures.removeValue(forKey: taskID)
-            let staged = Self.stagingURL(for: url)
-            if let error = failure ?? error.map({ GemmbeddingsError.downloadFailed("\(url.lastPathComponent): \($0.localizedDescription)") }) {
+            let staged = Self.stagingURL(taskID: taskID)
+            guard let download = downloads.removeValue(forKey: taskID) else {
+                if !wasCancelled, failure == nil, error == nil, byURL[url] == nil,
+                   FileManager.default.fileExists(atPath: staged.path) {
+                    if let previous = finished.updateValue(staged, forKey: url), previous != staged {
+                        try? FileManager.default.removeItem(at: previous)
+                    }
+                    return
+                }
+                if let resume, byURL[url] == nil {
+                    resumeData[url] = resume
+                }
                 try? FileManager.default.removeItem(at: staged)
-                continuation?.resume(throwing: error)
-            } else if FileManager.default.fileExists(atPath: staged.path) {
-                continuation?.resume(returning: staged)
-            } else {
-                continuation?.resume(throwing: GemmbeddingsError.downloadFailed("\(url.lastPathComponent): no file"))
+                return
+            }
+            if byURL[download.url] == taskID {
+                byURL.removeValue(forKey: download.url)
+            }
+            if let resume {
+                resumeData[download.url] = resume
+            }
+            let waiters = Array(download.waiters.values)
+            do {
+                if let error = failure ?? error.map({ GemmbeddingsError.downloadFailed("\(url.lastPathComponent): \($0.localizedDescription)") }) {
+                    throw error
+                }
+                guard FileManager.default.fileExists(atPath: staged.path) else {
+                    throw GemmbeddingsError.downloadFailed("\(url.lastPathComponent): no file")
+                }
+                let files = try Self.deliver(staged, count: waiters.count)
+                for (waiter, file) in zip(waiters, files) {
+                    waiter.resume(returning: file)
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: staged)
+                for waiter in waiters {
+                    waiter.resume(throwing: error)
+                }
             }
         case .eventsFinished:
             guard let completion = eventsCompletion else { return }
@@ -122,9 +186,8 @@ actor BackgroundDownloader {
         }
     }
 
-    static func stagingURL(for url: URL) -> URL {
-        let name = SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
-        return stagingDirectory.appendingPathComponent(name)
+    static func stagingURL(taskID: Int) -> URL {
+        stagingDirectory.appendingPathComponent("\(taskID).part")
     }
 
     fileprivate static var stagingDirectory: URL {
@@ -136,14 +199,31 @@ actor BackgroundDownloader {
         task.originalRequest?.url ?? task.taskDescription.flatMap(URL.init(string:))
     }
 
-    private static func deliver(_ staged: URL) throws -> URL {
-        let copy = stagingDirectory.appendingPathComponent("\(UUID().uuidString).tmp")
+    static func deliver(_ staged: URL, count: Int) throws -> [URL] {
+        let manager = FileManager.default
+        let directory = staged.deletingLastPathComponent()
+        var delivered: [URL] = []
         do {
-            try FileManager.default.linkItem(at: staged, to: copy)
+            for index in 0..<count {
+                let target = directory.appendingPathComponent("\(UUID().uuidString).tmp")
+                if index == count - 1 {
+                    try manager.moveItem(at: staged, to: target)
+                } else {
+                    do {
+                        try manager.linkItem(at: staged, to: target)
+                    } catch {
+                        try manager.copyItem(at: staged, to: target)
+                    }
+                }
+                delivered.append(target)
+            }
+            return delivered
         } catch {
-            try FileManager.default.copyItem(at: staged, to: copy)
+            for file in delivered {
+                try? manager.removeItem(at: file)
+            }
+            throw error
         }
-        return copy
     }
 }
 
@@ -162,7 +242,7 @@ private final class Delegate: NSObject, URLSessionDownloadDelegate, Sendable {
                 throw GemmbeddingsError.downloadFailed("\(url.lastPathComponent): HTTP \(status)")
             }
             let manager = FileManager.default
-            let staged = BackgroundDownloader.stagingURL(for: url)
+            let staged = BackgroundDownloader.stagingURL(taskID: downloadTask.taskIdentifier)
             try manager.createDirectory(at: BackgroundDownloader.stagingDirectory, withIntermediateDirectories: true)
             if manager.fileExists(atPath: staged.path) { try manager.removeItem(at: staged) }
             try manager.moveItem(at: location, to: staged)
@@ -175,8 +255,7 @@ private final class Delegate: NSObject, URLSessionDownloadDelegate, Sendable {
         _ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
         totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64
     ) {
-        guard let url = BackgroundDownloader.url(of: downloadTask) else { return }
-        sink.yield(.progress(url, totalBytesWritten))
+        sink.yield(.progress(downloadTask.taskIdentifier, totalBytesWritten))
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {

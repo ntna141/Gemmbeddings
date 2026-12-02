@@ -151,12 +151,14 @@ public enum ModelStore {
         }
         progress?(.preparing)
         let embedder = try await Embedder.load(from: directory)
-        for capability in capabilities {
-            try await embedder.load(capability)
+        let targets = Self.models(for: capabilities, in: directory) ?? []
+        var warmed = prepared(in: directory) ?? []
+        for name in targets.sorted() where !warmed.contains(name) {
+            try await embedder.load([name])
+            await embedder.unload([name])
+            warmed.insert(name)
+            try record(warmed, in: directory)
         }
-        let loaded = Set(await embedder.loadedFunctions)
-        await embedder.unload()
-        try record((prepared(in: directory) ?? []).union(loaded), in: directory)
     }
 
     private static let system = ProcessInfo.processInfo.operatingSystemVersionString
@@ -185,12 +187,30 @@ public enum ModelStore {
         return models(for: capabilities, in: manifest)
     }
 
-    private static func models(for capabilities: [Capability], in manifest: Manifest) -> Set<String> {
+    static func models(for capabilities: [Capability], in manifest: Manifest) -> Set<String> {
         let functions = manifest.functions.sorted { $0.tokens < $1.tokens }
-        var models = Set(capabilities.flatMap { Embedder.textFunctions(for: $0, among: functions) })
-        if capabilities.contains(.images) { models.insert(Embedder.visionModel) }
-        if capabilities.contains(.audio) { models.insert(Embedder.audioModel) }
-        return models
+        var textModels = Set<String>()
+        var mediaModels = Set<String>()
+        var cappedImages: [ImageDetail] = []
+        for capability in capabilities {
+            switch capability {
+            case .imagesUpTo(let detail):
+                mediaModels.insert(Embedder.visionModel)
+                cappedImages.append(detail)
+            case .images:
+                mediaModels.insert(Embedder.visionModel)
+                textModels.formUnion(Embedder.textFunctions(for: .images, among: functions))
+            case .audio:
+                mediaModels.insert(Embedder.audioModel)
+                textModels.formUnion(Embedder.textFunctions(for: .audio, among: functions))
+            case .queries, .documents, .documentsUpTo:
+                textModels.formUnion(Embedder.textFunctions(for: capability, among: functions))
+            }
+        }
+        for detail in cappedImages {
+            textModels.formUnion(Embedder.textFunctions(for: .imagesUpTo(detail), among: functions, installed: textModels))
+        }
+        return textModels.union(mediaModels)
     }
 
     static func package(size name: String) -> String {
@@ -275,7 +295,6 @@ public enum ModelStore {
                     defer { try? FileManager.default.removeItem(at: temporary) }
                     let actual = try await checksum(of: temporary)
                     guard actual == file.sha256 else {
-                        try? FileManager.default.removeItem(at: BackgroundDownloader.stagingURL(for: url))
                         throw GemmbeddingsError.downloadFailed("\(file.path): checksum \(actual), expected \(file.sha256)")
                     }
                     let destination = directory.appendingPathComponent(file.path)

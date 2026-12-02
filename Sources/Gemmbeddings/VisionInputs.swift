@@ -195,18 +195,19 @@ struct VisionInputs: @unchecked Sendable {
     }
 
     static func targetSize(height: Int, width: Int, tokens: Int) -> (height: Int, width: Int) {
+        let side = pool * patch
+        guard height > 0, width > 0, tokens > 0 else { return (side, side) }
         let maxPatches = tokens * pool * pool
         let factor = (Double(maxPatches * patch * patch) / Double(height * width)).squareRoot()
-        let side = pool * patch
         var h = Int((factor * Double(height) / Double(side)).rounded(.down)) * side
         var w = Int((factor * Double(width) / Double(side)).rounded(.down)) * side
         let longest = (maxPatches / (pool * pool)) * side
         if h == 0 {
             h = side
-            w = min(Int((Double(width) / Double(height)).rounded(.down)) * side, longest)
+            w = max(side, min(Int((Double(width) / Double(height)).rounded(.down)) * side, longest))
         } else if w == 0 {
             w = side
-            h = min(Int((Double(height) / Double(width)).rounded(.down)) * side, longest)
+            h = max(side, min(Int((Double(height) / Double(width)).rounded(.down)) * side, longest))
         }
         return (h, w)
     }

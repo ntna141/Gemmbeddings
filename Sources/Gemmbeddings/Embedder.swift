@@ -1,28 +1,57 @@
 @preconcurrency import CoreML
 import Foundation
 
+enum ModelKey: Hashable, Sendable {
+    case text(String)
+    case vision
+    case audio
+
+    var name: String {
+        switch self {
+        case .text(let name): name
+        case .vision: Embedder.visionModel
+        case .audio: Embedder.audioModel
+        }
+    }
+
+    init?(validating name: String, functions: [Manifest.Function]) {
+        if name == Embedder.visionModel {
+            self = .vision
+        } else if name == Embedder.audioModel {
+            self = .audio
+        } else if functions.contains(where: { $0.name == name }) {
+            self = .text(name)
+        } else {
+            return nil
+        }
+    }
+}
+
 public actor Embedder {
     static let nativeDimensions = 768
+    static let mediaTokenOverhead = 4
 
     public nonisolated let dimensions: Dimensions
     nonisolated let tokenizer: GemmaTokenizer
     nonisolated let functions: [Manifest.Function]
     public nonisolated var maxTokens: Int { functions.last!.tokens }
+    public nonisolated var installedMaxTokens: Int? { try? largestAvailable(installedFunctions) }
 
     nonisolated let table: TokenTable
     nonisolated let directory: URL
     nonisolated let computeUnits: MLComputeUnits
     nonisolated let visionComputeUnits: MLComputeUnits
     nonisolated let audioComputeUnits: MLComputeUnits
-    nonisolated let rope: RopeTables
     nonisolated let maxPreparationMemory: Int
     nonisolated let idleUnload: Duration?
 
-    private var tasks: [String: Task<LoadedModel, any Error>] = [:]
+    private var textModels: [String: Task<LoadedModel, any Error>] = [:]
+    private var visionTask: Task<(LoadedModel, VisionAssets), any Error>?
+    private var audioTask: Task<(LoadedModel, AudioAssets), any Error>?
+    private var rope: RopeTables?
+    private var activeCalls = 0
     private var idleTimer: Task<Void, Never>?
     private nonisolated let pressure: MemoryPressure?
-    var vision: VisionAssets?
-    var audio: AudioAssets?
 
     private init(
         dimensions: Dimensions, tokenizer: GemmaTokenizer, functions: [Manifest.Function], table: TokenTable,
@@ -40,7 +69,6 @@ public actor Embedder {
         self.audioComputeUnits = audioComputeUnits
         self.maxPreparationMemory = maxPreparationMemory
         self.idleUnload = idleUnload
-        rope = RopeTables(maxPosition: functions.last!.tokens)
         let watcher = unloadOnMemoryPressure ? MemoryPressure() : nil
         pressure = watcher
         if let watcher {
@@ -138,88 +166,150 @@ public actor Embedder {
     }
 
     @concurrent public func load(_ names: [String]? = nil) async throws {
-        let functions = try selected(names)
+        let keys = try selectedKeys(names)
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for function in functions {
-                group.addTask { _ = try await self.model(function.name) }
+            for key in keys {
+                group.addTask {
+                    switch key {
+                    case .text(let name): _ = try await self.textModel(name)
+                    case .vision: _ = try await self.visionResource()
+                    case .audio: _ = try await self.audioResource()
+                    }
+                }
             }
             try await group.waitForAll()
         }
     }
 
     public func unload(_ names: [String]? = nil) {
-        let released: [Task<LoadedModel, any Error>]
-        if let names {
-            released = names.compactMap { tasks.removeValue(forKey: $0) }
-        } else {
-            released = Array(tasks.values)
-            tasks.removeAll()
-        }
-        if tasks.isEmpty {
-            idleTimer?.cancel()
-            idleTimer = nil
-        }
+        let keys = names.map { $0.compactMap { ModelKey(validating: $0, functions: functions) } } ?? loadedKeys
+        let released = keys.compactMap(evict)
+        pruneRope()
+        syncIdleTimer()
         guard !released.isEmpty else { return }
         Task.detached(priority: .utility) { withExtendedLifetime(released) {} }
     }
 
     public var loadedFunctions: [String] {
-        tasks.keys.sorted()
+        loadedKeys.map(\.name).sorted()
     }
 
-    private nonisolated func selected(_ names: [String]?) throws -> [Manifest.Function] {
-        guard let names else { return functions }
-        return try names.map { name in
-            guard let function = functions.first(where: { $0.name == name }) else {
-                throw GemmbeddingsError.invalidAsset("no function \(name); the model has \(functions.map(\.name))")
-            }
-            return function
+    private var loadedKeys: [ModelKey] {
+        var keys = textModels.keys.map(ModelKey.text)
+        if visionTask != nil { keys.append(.vision) }
+        if audioTask != nil { keys.append(.audio) }
+        return keys
+    }
+
+    private func evict(_ key: ModelKey) -> (any Sendable)? {
+        switch key {
+        case .text(let function):
+            return textModels.removeValue(forKey: function)
+        case .vision:
+            defer { visionTask = nil }
+            return visionTask
+        case .audio:
+            defer { audioTask = nil }
+            return audioTask
         }
     }
 
-    func model(_ name: String) async throws -> MLModel {
-        touch()
-        let task: Task<LoadedModel, any Error>
-        if let existing = tasks[name] {
+    func beginUse() {
+        activeCalls += 1
+        syncIdleTimer()
+    }
+
+    func endUse() {
+        activeCalls = max(activeCalls - 1, 0)
+        syncIdleTimer()
+    }
+
+    func textModel(_ name: String) async throws -> (MLModel, RopeTables) {
+        let directory = self.directory
+        let computeUnits = self.computeUnits
+        let loaded = try await cached(
+            get: { textModels[name] },
+            set: { textModels[name] = $0 },
+            load: { try await Self.loadTextModel(name: name, directory: directory, computeUnits: computeUnits) }
+        )
+        return (loaded.model, ropeTables())
+    }
+
+    func visionResource() async throws -> (LoadedModel, VisionAssets) {
+        let directory = self.directory
+        let computeUnits = self.visionComputeUnits
+        return try await cached(
+            get: { visionTask },
+            set: { visionTask = $0 },
+            load: { try await Self.loadVision(directory: directory, computeUnits: computeUnits) }
+        )
+    }
+
+    func audioResource() async throws -> (LoadedModel, AudioAssets) {
+        let directory = self.directory
+        let computeUnits = self.audioComputeUnits
+        return try await cached(
+            get: { audioTask },
+            set: { audioTask = $0 },
+            load: { try await Self.loadAudio(directory: directory, computeUnits: computeUnits) }
+        )
+    }
+
+    private func cached<Value: Sendable>(
+        get: () -> Task<Value, any Error>?,
+        set: (Task<Value, any Error>?) -> Void,
+        load: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        let task: Task<Value, any Error>
+        if let existing = get() {
             task = existing
         } else {
-            let (url, units) = try await location(of: name)
-            if let existing = tasks[name] {
-                task = existing
-            } else {
-                let created = Task {
-                    let configuration = MLModelConfiguration()
-                    configuration.computeUnits = units
-                    return LoadedModel(model: try await MLModel.load(contentsOf: url, configuration: configuration))
-                }
-                tasks[name] = created
-                task = created
-            }
+            let created = Task<Value, any Error> { try await load() }
+            set(created)
+            task = created
         }
         do {
-            let loaded = try await task.value.model
-            touch()
+            let loaded = try await task.value
+            syncIdleTimer(reset: true)
             return loaded
         } catch {
-            if tasks[name] == task { tasks[name] = nil }
+            if get() == task {
+                set(nil)
+                pruneRope()
+                syncIdleTimer()
+            }
             throw error
         }
     }
 
-    private func location(of name: String) async throws -> (URL, MLComputeUnits) {
-        if name == Self.visionModel { return (try await visionAssets().modelURL, visionComputeUnits) }
-        if name == Self.audioModel { return (try await audioAssets().modelURL, audioComputeUnits) }
-        let compiled = ModelStore.compiledURL(size: name, in: directory)
-        guard FileManager.default.fileExists(atPath: compiled.path) else {
-            throw GemmbeddingsError.notInstalled(name)
-        }
-        return (compiled, computeUnits)
+    private var hasLoadedResources: Bool {
+        !textModels.isEmpty || visionTask != nil || audioTask != nil
     }
 
-    private func touch() {
-        idleTimer?.cancel()
-        idleTimer = nil
-        guard let idleUnload, !tasks.isEmpty else { return }
+    private func ropeTables() -> RopeTables {
+        if let rope { return rope }
+        let made = RopeTables(maxPosition: functions.last!.tokens)
+        rope = made
+        return made
+    }
+
+    private func pruneRope() {
+        if textModels.isEmpty {
+            rope = nil
+        }
+    }
+
+    private func syncIdleTimer(reset: Bool = false) {
+        guard activeCalls == 0, let idleUnload, hasLoadedResources else {
+            idleTimer?.cancel()
+            idleTimer = nil
+            return
+        }
+        if reset {
+            idleTimer?.cancel()
+            idleTimer = nil
+        }
+        guard idleTimer == nil else { return }
         idleTimer = Task(priority: .utility) { [weak self, idleUnload] in
             try? await Task.sleep(for: idleUnload)
             await self?.unloadIfExpired()
@@ -227,14 +317,54 @@ public actor Embedder {
     }
 
     private func unloadIfExpired() {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, activeCalls == 0 else { return }
         unload()
+    }
+
+    private nonisolated func selectedKeys(_ names: [String]?) throws -> [ModelKey] {
+        guard let names else { return functions.map { .text($0.name) } }
+        return try names.map { name in
+            guard let key = ModelKey(validating: name, functions: functions) else {
+                throw GemmbeddingsError.invalidAsset("no function \(name); the model has \(functions.map(\.name))")
+            }
+            return key
+        }
+    }
+
+    @concurrent private static func loadModel(at url: URL, computeUnits: MLComputeUnits) async throws -> LoadedModel {
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = computeUnits
+        return LoadedModel(model: try await MLModel.load(contentsOf: url, configuration: configuration))
+    }
+
+    @concurrent private static func loadTextModel(
+        name: String, directory: URL, computeUnits: MLComputeUnits
+    ) async throws -> LoadedModel {
+        let compiled = ModelStore.compiledURL(size: name, in: directory)
+        guard FileManager.default.fileExists(atPath: compiled.path) else {
+            throw GemmbeddingsError.notInstalled(name)
+        }
+        return try await loadModel(at: compiled, computeUnits: computeUnits)
+    }
+
+    @concurrent private static func loadVision(
+        directory: URL, computeUnits: MLComputeUnits
+    ) async throws -> (LoadedModel, VisionAssets) {
+        let assets = try await loadVisionAssets(in: directory)
+        return (try await loadModel(at: assets.modelURL, computeUnits: computeUnits), assets)
+    }
+
+    @concurrent private static func loadAudio(
+        directory: URL, computeUnits: MLComputeUnits
+    ) async throws -> (LoadedModel, AudioAssets) {
+        let assets = try await loadAudioAssets(in: directory)
+        return (try await loadModel(at: assets.modelURL, computeUnits: computeUnits), assets)
     }
 
     nonisolated func encode(_ function: Manifest.Function, sequences: [Sequence]) async throws -> [[Float]] {
         let S = function.tokens
         let sequences = sequences.map { $0.prefix(S) }
-        let model = try await model(function.name)
+        let (model, rope) = try await textModel(function.name)
         let inputs = try Inputs(S: S, slots: function.slots)
         var offset = 0
         var segments: [(offset: Int, count: Int)] = []
