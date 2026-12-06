@@ -2,10 +2,8 @@ import Foundation
 
 public enum GemmbeddingsError: Error, Equatable, LocalizedError {
     case invalidAsset(String)
-    case unsupported(String)
     case predictionFailed(String)
     case downloadFailed(String)
-    case notLoaded(String)
     case notInstalled(String)
     case tooLong(limit: Int)
 
@@ -19,10 +17,8 @@ public enum GemmbeddingsError: Error, Equatable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .invalidAsset(let reason): "Invalid Gemmbeddings asset: \(reason)"
-        case .unsupported(let reason): "Gemmbeddings unsupported: \(reason)"
         case .predictionFailed(let reason): "Gemmbeddings prediction failed: \(reason)"
         case .downloadFailed(let reason): "Gemmbeddings download failed: \(reason)"
-        case .notLoaded(let name): "Gemmbeddings \(name) is not loaded; call load first"
         case .notInstalled(let component): "Gemmbeddings \(component) model is not installed"
         case .tooLong(let limit): "Gemmbeddings input is longer than \(limit) tokens"
         }

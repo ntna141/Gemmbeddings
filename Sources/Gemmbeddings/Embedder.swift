@@ -1,5 +1,8 @@
 @preconcurrency import CoreML
 import Foundation
+import OSLog
+
+private let log = Logger(subsystem: "Gemmbeddings", category: "Embedder")
 
 enum ModelKey: Hashable, Sendable {
     case text(String)
@@ -34,6 +37,7 @@ public actor Embedder {
         public var visionComputeUnits: MLComputeUnits
         public var audioComputeUnits: MLComputeUnits
         public var maxPreparationMemory: Int
+        public var maxLoadedTextModels: Int?
         public var idleUnload: Duration?
         public var unloadOnMemoryPressure: Bool
 
@@ -43,6 +47,7 @@ public actor Embedder {
             visionComputeUnits: MLComputeUnits = .cpuAndGPU,
             audioComputeUnits: MLComputeUnits = .cpuAndNeuralEngine,
             maxPreparationMemory: Int = 512 << 20,
+            maxLoadedTextModels: Int? = nil,
             idleUnload: Duration? = nil,
             unloadOnMemoryPressure: Bool = true
         ) {
@@ -51,6 +56,7 @@ public actor Embedder {
             self.visionComputeUnits = visionComputeUnits
             self.audioComputeUnits = audioComputeUnits
             self.maxPreparationMemory = maxPreparationMemory
+            self.maxLoadedTextModels = maxLoadedTextModels
             self.idleUnload = idleUnload
             self.unloadOnMemoryPressure = unloadOnMemoryPressure
         }
@@ -91,6 +97,8 @@ public actor Embedder {
     nonisolated var idleUnload: Duration? { configuration.idleUnload }
 
     private var textModels: [String: Task<LoadedModel, any Error>] = [:]
+    private var textOrder: [String] = []
+    private var inputPool: [String: [Inputs]] = [:]
     private var visionTask: Task<(LoadedModel, VisionAssets), any Error>?
     private var audioTask: Task<(LoadedModel, AudioAssets), any Error>?
     private var rope: RopeTables?
@@ -111,7 +119,7 @@ public actor Embedder {
         pressure = watcher
         if let watcher {
             watcher.start { [weak self] in
-                Task { await self?.unload() }
+                Task { await self?.unloadForMemoryPressure() }
             }
         }
     }
@@ -166,13 +174,23 @@ public actor Embedder {
         embeddings(items: inputs.map(Item.init))
     }
 
+    public nonisolated func embeddings(
+        pdfAt url: URL, detail: ImageDetail = .auto, truncation: Truncation = .toInstalledSize
+    ) -> Embeddings {
+        embeddings {
+            try Input.pdfPages(of: url, detail: detail, truncation: truncation).map(Item.init)
+        }
+    }
+
     @concurrent public func tokenCount(of input: Input) async throws -> Int {
         try tokens(in: Item(input))
     }
 
     @concurrent public func willTruncate(_ input: Input) async throws -> Bool {
+        let item = Item(input)
+        if try audioTruncates(in: item) { return true }
         let limit = try limit(for: input.truncation, available: installedFunctions)
-        return try tokens(in: Item(input), upTo: limit + 1) > limit
+        return try tokens(in: item, upTo: limit + 1) > limit
     }
 
     nonisolated var functionNames: [String] { functions.map(\.name) }
@@ -277,6 +295,7 @@ public actor Embedder {
         pruneRope()
         syncIdleTimer()
         guard !released.isEmpty else { return }
+        log.debug("unloaded \(keys.map(\.name).joined(separator: ", "), privacy: .public)")
         Task.detached(priority: .utility) { withExtendedLifetime(released) {} }
     }
 
@@ -312,7 +331,11 @@ public actor Embedder {
     private func evict(_ key: ModelKey) -> (any Sendable)? {
         switch key {
         case .text(let function):
-            return textModels.removeValue(forKey: function)
+            textOrder.removeAll { $0 == function }
+            let pooled = inputPool.removeValue(forKey: function)
+            let task = textModels.removeValue(forKey: function)
+            guard task != nil || pooled != nil else { return nil }
+            return (task, pooled)
         case .vision:
             defer { visionTask = nil }
             return visionTask
@@ -320,6 +343,52 @@ public actor Embedder {
             defer { audioTask = nil }
             return audioTask
         }
+    }
+
+    private func touchTextModel(_ name: String) {
+        textOrder.removeAll { $0 == name }
+        textOrder.append(name)
+        guard let limit = configuration.maxLoadedTextModels else { return }
+        let cap = max(limit, 1)
+        var evicted: [ModelKey] = []
+        while textModels.count > cap, let oldest = textOrder.first(where: { $0 != name }) {
+            textOrder.removeAll { $0 == oldest }
+            evicted.append(.text(oldest))
+        }
+        if !evicted.isEmpty {
+            unload(keys: evicted)
+        }
+    }
+
+    private func checkoutText(_ function: Manifest.Function) async throws -> (LoadedModel, RopeTables, Inputs) {
+        let directory = self.directory
+        let computeUnits = self.computeUnits
+        let loaded = try await cached(
+            get: { textModels[function.name] },
+            set: {
+                textModels[function.name] = $0
+                if $0 == nil { textOrder.removeAll { $0 == function.name } }
+            },
+            load: { try await Self.loadTextModel(name: function.name, directory: directory, computeUnits: computeUnits) }
+        )
+        touchTextModel(function.name)
+        let inputs: Inputs
+        if var bucket = inputPool[function.name], let reused = bucket.popLast() {
+            inputPool[function.name] = bucket.isEmpty ? nil : bucket
+            reused.reset()
+            inputs = reused
+        } else {
+            inputs = try Inputs(S: function.tokens, slots: function.slots)
+        }
+        return (loaded, ropeTables(), inputs)
+    }
+
+    private func returnInputs(_ inputs: Inputs, for name: String) {
+        guard textModels[name] != nil else { return }
+        var bucket = inputPool[name] ?? []
+        guard bucket.count < Self.textCallsInFlight else { return }
+        bucket.append(inputs)
+        inputPool[name] = bucket
     }
 
     func beginUse() {
@@ -337,9 +406,13 @@ public actor Embedder {
         let computeUnits = self.computeUnits
         let loaded = try await cached(
             get: { textModels[name] },
-            set: { textModels[name] = $0 },
+            set: {
+                textModels[name] = $0
+                if $0 == nil { textOrder.removeAll { $0 == name } }
+            },
             load: { try await Self.loadTextModel(name: name, directory: directory, computeUnits: computeUnits) }
         )
+        touchTextModel(name)
         return (loaded.model, ropeTables())
     }
 
@@ -426,6 +499,13 @@ public actor Embedder {
 
     private func unloadIfExpired() {
         guard !Task.isCancelled, activeCalls == 0 else { return }
+        log.info("unloading models after idle timeout")
+        unload()
+    }
+
+    private func unloadForMemoryPressure() {
+        guard hasLoadedResources else { return }
+        log.notice("unloading models after memory pressure")
         unload()
     }
 
@@ -442,7 +522,9 @@ public actor Embedder {
     @concurrent private static func loadModel(at url: URL, computeUnits: MLComputeUnits) async throws -> LoadedModel {
         let configuration = MLModelConfiguration()
         configuration.computeUnits = computeUnits
-        return LoadedModel(model: try await MLModel.load(contentsOf: url, configuration: configuration))
+        let model = try await MLModel.load(contentsOf: url, configuration: configuration)
+        log.debug("loaded \(url.lastPathComponent, privacy: .public)")
+        return LoadedModel(model: model)
     }
 
     @concurrent private static func loadTextModel(
@@ -472,39 +554,45 @@ public actor Embedder {
     nonisolated func encode(_ function: Manifest.Function, sequences: [Sequence]) async throws -> [[Float]] {
         let S = function.tokens
         let sequences = sequences.map { $0.prefix(S) }
-        let (model, rope) = try await textModel(function.name)
-        let inputs = try Inputs(S: S, slots: function.slots)
-        var offset = 0
-        var segments: [(offset: Int, count: Int)] = []
-        for (slot, sequence) in sequences.enumerated() {
-            let count = sequence.count
-            var at = offset
-            for piece in sequence.pieces {
-                switch piece {
-                case .tokens(let ids):
-                    table.writeChannelsFirst(ids, to: inputs.embeds, offset: at, stride: S)
-                    at += ids.count
-                case .soft(let soft):
-                    soft.write(to: inputs.embeds, offset: at, stride: S)
-                    at += soft.count
+        let (loaded, rope, inputs) = try await checkoutText(function)
+        do {
+            var offset = 0
+            var segments: [(offset: Int, count: Int)] = []
+            for (slot, sequence) in sequences.enumerated() {
+                let count = sequence.count
+                var at = offset
+                for piece in sequence.pieces {
+                    switch piece {
+                    case .tokens(let ids):
+                        table.writeChannelsFirst(ids, to: inputs.embeds, offset: at, stride: S)
+                        at += ids.count
+                    case .soft(let soft):
+                        soft.write(to: inputs.embeds, offset: at, stride: S)
+                        at += soft.count
+                    }
                 }
+                (inputs.pool + slot * S + offset).update(repeating: Float16(1 / Float(count)), count: count)
+                for key in offset..<(offset + count) {
+                    (inputs.bias + key * S + offset).update(repeating: 0, count: count)
+                }
+                segments.append((offset, count))
+                offset += count
             }
-            (inputs.pool + slot * S + offset).update(repeating: Float16(1 / Float(count)), count: count)
-            for key in offset..<(offset + count) {
-                (inputs.bias + key * S + offset).update(repeating: 0, count: count)
-            }
-            segments.append((offset, count))
-            offset += count
+            for position in offset..<S { inputs.bias[position * S + position] = 0 }
+            table.writeChannelsFirst(
+                [Int32](repeating: tokenizer.padId, count: S - offset), to: inputs.embeds, offset: offset, stride: S)
+            rope.write(segments, into: inputs)
+            let output = try await loaded.model.prediction(from: inputs.provider)
+            guard let embedding = output.featureValue(for: "embedding")?.multiArrayValue,
+                  embedding.count == Self.nativeDimensions * function.slots
+            else { throw GemmbeddingsError.predictionFailed("\(function.name) returned no [768, \(function.slots)] embedding") }
+            let result = Self.columns(of: embedding, count: sequences.count)
+            await returnInputs(inputs, for: function.name)
+            return result
+        } catch {
+            await returnInputs(inputs, for: function.name)
+            throw error
         }
-        for position in offset..<S { inputs.bias[position * S + position] = 0 }
-        table.writeChannelsFirst(
-            [Int32](repeating: tokenizer.padId, count: S - offset), to: inputs.embeds, offset: offset, stride: S)
-        rope.write(segments, into: inputs)
-        let output = try await model.prediction(from: inputs.provider)
-        guard let embedding = output.featureValue(for: "embedding")?.multiArrayValue,
-              embedding.count == Self.nativeDimensions * function.slots
-        else { throw GemmbeddingsError.predictionFailed("\(function.name) returned no [768, \(function.slots)] embedding") }
-        return Self.columns(of: embedding, count: sequences.count)
     }
 
     private static func columns(of array: MLMultiArray, count: Int) -> [[Float]] {
@@ -521,15 +609,32 @@ public actor Embedder {
     }
 }
 
-struct Inputs {
+extension MLMultiArray {
+    static func contiguousFloat16(shape: [Int]) throws -> MLMultiArray {
+        let array = try MLMultiArray(shape: shape.map { NSNumber(value: $0) }, dataType: .float16)
+        var expected = 1
+        for (dimension, stride) in zip(shape, array.strides.map(\.intValue)).reversed() {
+            if dimension > 1 && stride != expected {
+                throw GemmbeddingsError.predictionFailed("non-contiguous MLMultiArray strides for shape \(shape)")
+            }
+            expected *= dimension
+        }
+        return array
+    }
+}
+
+struct Inputs: @unchecked Sendable {
     let S: Int
+    let slots: Int
     let arrays: [String: MLMultiArray]
+    let provider: MLDictionaryFeatureProvider
     let embeds, bias, cosLocal, sinLocal, cosGlobal, sinGlobal, pool: UnsafeMutablePointer<Float16>
 
     init(S: Int, slots: Int) throws {
         self.S = S
+        self.slots = slots
         func array(_ shape: [Int]) throws -> MLMultiArray {
-            let a = try MLMultiArray(shape: shape.map { NSNumber(value: $0) }, dataType: .float16)
+            let a = try MLMultiArray.contiguousFloat16(shape: shape)
             memset(a.dataPointer, 0, a.count * 2)
             return a
         }
@@ -541,6 +646,7 @@ struct Inputs {
             "pool": try array([1, 1, slots, S]),
         ]
         self.arrays = arrays
+        provider = try MLDictionaryFeatureProvider(dictionary: arrays.mapValues { MLFeatureValue(multiArray: $0) })
         func pointer(_ name: String) -> UnsafeMutablePointer<Float16> {
             arrays[name]!.dataPointer.assumingMemoryBound(to: Float16.self)
         }
@@ -554,8 +660,13 @@ struct Inputs {
         bias.update(repeating: -10_000, count: S * S)
     }
 
-    var provider: MLDictionaryFeatureProvider {
-        get throws { try MLDictionaryFeatureProvider(dictionary: arrays.mapValues { MLFeatureValue(multiArray: $0) }) }
+    func reset() {
+        bias.update(repeating: -10_000, count: S * S)
+        memset(pool, 0, slots * S * 2)
+        memset(cosLocal, 0, 256 * S * 2)
+        memset(sinLocal, 0, 256 * S * 2)
+        memset(cosGlobal, 0, 512 * S * 2)
+        memset(sinGlobal, 0, 512 * S * 2)
     }
 }
 

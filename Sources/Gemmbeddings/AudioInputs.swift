@@ -23,12 +23,19 @@ enum AudioInput: Sendable {
     func sampleCount() -> Int? {
         switch self {
         case .samples(let samples, let rate):
-            return min(Int((Double(samples.count) * Self.sampleRate / rate).rounded()), Self.maxSamples)
+            guard rate > 0 else { return nil }
+            return Int((Double(samples.count) * Self.sampleRate / rate).rounded())
         case .file(let url):
             guard let file = try? AVAudioFile(forReading: url) else { return nil }
             let rate = file.processingFormat.sampleRate
-            return min(Int((Double(file.length) * Self.sampleRate / rate).rounded()), Self.maxSamples)
+            guard rate > 0 else { return nil }
+            return Int((Double(file.length) * Self.sampleRate / rate).rounded())
         }
+    }
+
+    func exceeds(frames capacity: Int) -> Bool {
+        guard let samples = sampleCount() else { return false }
+        return samples > Self.maxSamples || AudioFeatures.validFrames(samples: samples) > capacity
     }
 
     private static func read(_ url: URL) throws -> [Float] {
@@ -54,8 +61,14 @@ enum AudioInput: Sendable {
         let count = Int(buffer.frameLength)
         let channelCount = Int(format.channelCount)
         var mono = [Float](repeating: 0, count: count)
-        for channel in 0..<channelCount {
-            vDSP_vadd(mono, 1, channels[channel], format.isInterleaved ? channelCount : 1, &mono, 1, vDSP_Length(count))
+        if format.isInterleaved {
+            for channel in 0..<channelCount {
+                vDSP_vadd(mono, 1, channels[0] + channel, channelCount, &mono, 1, vDSP_Length(count))
+            }
+        } else {
+            for channel in 0..<channelCount {
+                vDSP_vadd(mono, 1, channels[channel], 1, &mono, 1, vDSP_Length(count))
+            }
         }
         if channelCount > 1 {
             var divisor = Float(channelCount)
@@ -114,11 +127,27 @@ struct MelFilters: Sendable {
     }
 }
 
+private final class DFTSetup: @unchecked Sendable {
+    let raw: OpaquePointer
+
+    init(length: Int) {
+        raw = vDSP_DFT_zrop_CreateSetup(nil, vDSP_Length(length), .FORWARD)!
+    }
+
+    deinit {
+        vDSP_DFT_DestroySetup(raw)
+    }
+}
+
 struct AudioFeatures {
     static let frameLength = 320
     static let hop = 160
     static let fft = 512
     static let melFloor: Float = 0.001
+    private static let window: [Float] = (0..<frameLength).map {
+        Float(0.5 - 0.5 * cos(2 * Double.pi * Double($0) / Double(frameLength)))
+    }
+    private static let dft = DFTSetup(length: fft)
 
     static func validFrames(samples: Int) -> Int {
         let padded = (samples + 127) / 128 * 128
@@ -139,9 +168,6 @@ struct AudioFeatures {
         var padded = [Float](repeating: 0, count: frameLength / 2 + frames * hop + frameLength + 1)
         let copy = min(samples.count, padded.count - frameLength / 2)
         padded.replaceSubrange((frameLength / 2)..<(frameLength / 2 + copy), with: samples.prefix(copy))
-        let window = (0..<frameLength).map { Float(0.5 - 0.5 * cos(2 * Double.pi * Double($0) / Double(frameLength))) }
-        let setup = vDSP_DFT_zrop_CreateSetup(nil, vDSP_Length(fft), .FORWARD)!
-        defer { vDSP_DFT_DestroySetup(setup) }
         let half = fft / 2
         var magnitudes = [Float](repeating: 0, count: frames * MelFilters.frequencies)
         var even = [Float](repeating: 0, count: half), odd = [Float](repeating: 0, count: half)
@@ -156,7 +182,7 @@ struct AudioFeatures {
                 even[i] = frame[2 * i]
                 odd[i] = frame[2 * i + 1]
             }
-            vDSP_DFT_Execute(setup, even, odd, &real, &imaginary)
+            vDSP_DFT_Execute(dft.raw, even, odd, &real, &imaginary)
             let row = index * MelFilters.frequencies
             magnitudes[row] = abs(real[0]) / 2
             magnitudes[row + half] = abs(imaginary[0]) / 2
@@ -190,8 +216,8 @@ struct AudioInputs: @unchecked Sendable {
         guard frames > 0 else { throw GemmbeddingsError.invalidAsset("audio is too short") }
         let used = min(frames, capacity)
         let half = (capacity - 1) / 2 + 1
-        mel = try MLMultiArray(shape: [1, 1, NSNumber(value: capacity), 128], dataType: .float16)
-        frameMask = try MLMultiArray(shape: [1, 1, NSNumber(value: half), 1], dataType: .float16)
+        mel = try MLMultiArray.contiguousFloat16(shape: [1, 1, capacity, 128])
+        frameMask = try MLMultiArray.contiguousFloat16(shape: [1, 1, half, 1])
         let melPointer = mel.dataPointer.assumingMemoryBound(to: Float16.self)
         melPointer.update(repeating: 0, count: mel.count)
         for i in 0..<(used * 128) { melPointer[i] = Float16(values[i]) }
