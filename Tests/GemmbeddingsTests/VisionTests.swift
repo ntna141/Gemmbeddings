@@ -38,10 +38,8 @@ actor VisionShared {
         if let embedder { return embedder }
         try await ModelStore.install(.vision, from: modelDirectory!)
         try await ModelStore.install(.audio, from: modelDirectory!)
-        let loaded = try await Embedder.load(from: modelDirectory!, dimensions: .d768)
-        try await loaded.load(.documents)
-        try await loaded.load(.images)
-        try await loaded.load(.audio)
+        let loaded = try await Embedder.load(from: modelDirectory!, configuration: .init(dimensions: .d768))
+        try await loaded.load([.documents, .images, .audio])
         embedder = loaded
         return loaded
     }
@@ -123,7 +121,7 @@ struct VisionTests {
             context.endPDFPage()
         }
         context.closePDF()
-        let count = try await embedder.pageCount(ofPDFAt: pdf)
+        let count = try await Embedder.pageCount(ofPDFAt: pdf)
         let pages = try await embedder.embeddings((0..<count).map { .pdfPage(pdf, page: $0) }).vectors()
         #expect(pages.count == 10)
         #expect(pages.allSatisfy { cosine($0, pages[0]) >= 0.9999 })
@@ -305,7 +303,7 @@ struct VisionTests {
         #expect(Date().timeIntervalSince(start) < 0.005)
         let results = try await stream.collect()
         #expect(throws: GemmbeddingsError.self) { try results[0].get() }
-        await #expect(throws: GemmbeddingsError.self) { try await embedder.pageCount(ofPDFAt: missing) }
+        await #expect(throws: GemmbeddingsError.self) { try await Embedder.pageCount(ofPDFAt: missing) }
     }
 
     @Test func tokenCountMatchesWhatEmbedUses() async throws {
@@ -334,7 +332,7 @@ struct VisionTests {
         let long = String(repeating: "the sync engine merges every field ", count: 400)
         let results = try await embedder.embeddings([
             .document("short note"),
-            Input([.text(long)], prompt: .document(title: nil), truncation: .none),
+            .document(long, truncation: .none),
             .document(long),
         ]).collect()
         #expect(try results[0].get() == (try await embedder.embed(.document("short note"))))
@@ -371,15 +369,15 @@ struct VisionTests {
         let image = try ImageSource.image(at: try fixtureImageURL("tiny.png"))
         #expect(await !embedder.isLoaded(.images))
         _ = try await embedder.embed(.image(image))
-        #expect(await embedder.loadedFunctions.contains(Embedder.visionModel))
+        #expect(await embedder.loadedResources.contains(.vision))
         _ = try await embedder.embed(.query("flower"))
         #expect(await embedder.isLoaded(.queries))
         await embedder.unload(.images)
         #expect(await !embedder.isLoaded(.images))
-        #expect(await embedder.loadedFunctions == [embedder.functions[0].name])
+        #expect(await embedder.loadedResources == [.text(tokens: embedder.functions[0].tokens)])
         await embedder.unload()
         #expect(await !embedder.isLoaded(.queries))
-        #expect(await embedder.loadedFunctions.isEmpty)
+        #expect(await embedder.loadedResources.isEmpty)
     }
 }
 

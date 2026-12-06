@@ -28,10 +28,55 @@ enum ModelKey: Hashable, Sendable {
 }
 
 public actor Embedder {
+    public struct Configuration: Sendable, Equatable {
+        public var dimensions: Dimensions
+        public var textComputeUnits: MLComputeUnits
+        public var visionComputeUnits: MLComputeUnits
+        public var audioComputeUnits: MLComputeUnits
+        public var maxPreparationMemory: Int
+        public var idleUnload: Duration?
+        public var unloadOnMemoryPressure: Bool
+
+        public init(
+            dimensions: Dimensions = .d512,
+            textComputeUnits: MLComputeUnits = .cpuAndNeuralEngine,
+            visionComputeUnits: MLComputeUnits = .cpuAndGPU,
+            audioComputeUnits: MLComputeUnits = .cpuAndNeuralEngine,
+            maxPreparationMemory: Int = 512 << 20,
+            idleUnload: Duration? = nil,
+            unloadOnMemoryPressure: Bool = true
+        ) {
+            self.dimensions = dimensions
+            self.textComputeUnits = textComputeUnits
+            self.visionComputeUnits = visionComputeUnits
+            self.audioComputeUnits = audioComputeUnits
+            self.maxPreparationMemory = maxPreparationMemory
+            self.idleUnload = idleUnload
+            self.unloadOnMemoryPressure = unloadOnMemoryPressure
+        }
+    }
+
+    public enum Resource: Hashable, Sendable, Comparable {
+        case text(tokens: Int)
+        case vision
+        case audio
+
+        public static func < (lhs: Resource, rhs: Resource) -> Bool {
+            switch (lhs, rhs) {
+            case (.text(let a), .text(let b)): a < b
+            case (.text, _): true
+            case (_, .text): false
+            case (.vision, .audio): true
+            default: false
+            }
+        }
+    }
+
     static let nativeDimensions = 768
     static let mediaTokenOverhead = 4
 
-    public nonisolated let dimensions: Dimensions
+    public nonisolated let configuration: Configuration
+    public nonisolated var dimensions: Dimensions { configuration.dimensions }
     nonisolated let tokenizer: GemmaTokenizer
     nonisolated let functions: [Manifest.Function]
     public nonisolated var maxTokens: Int { functions.last!.tokens }
@@ -39,11 +84,11 @@ public actor Embedder {
 
     nonisolated let table: TokenTable
     nonisolated let directory: URL
-    nonisolated let computeUnits: MLComputeUnits
-    nonisolated let visionComputeUnits: MLComputeUnits
-    nonisolated let audioComputeUnits: MLComputeUnits
-    nonisolated let maxPreparationMemory: Int
-    nonisolated let idleUnload: Duration?
+    nonisolated var computeUnits: MLComputeUnits { configuration.textComputeUnits }
+    nonisolated var visionComputeUnits: MLComputeUnits { configuration.visionComputeUnits }
+    nonisolated var audioComputeUnits: MLComputeUnits { configuration.audioComputeUnits }
+    nonisolated var maxPreparationMemory: Int { configuration.maxPreparationMemory }
+    nonisolated var idleUnload: Duration? { configuration.idleUnload }
 
     private var textModels: [String: Task<LoadedModel, any Error>] = [:]
     private var visionTask: Task<(LoadedModel, VisionAssets), any Error>?
@@ -54,22 +99,15 @@ public actor Embedder {
     private nonisolated let pressure: MemoryPressure?
 
     private init(
-        dimensions: Dimensions, tokenizer: GemmaTokenizer, functions: [Manifest.Function], table: TokenTable,
-        directory: URL, computeUnits: MLComputeUnits, visionComputeUnits: MLComputeUnits,
-        audioComputeUnits: MLComputeUnits, maxPreparationMemory: Int, idleUnload: Duration?,
-        unloadOnMemoryPressure: Bool
+        configuration: Configuration, tokenizer: GemmaTokenizer, functions: [Manifest.Function], table: TokenTable,
+        directory: URL
     ) {
-        self.dimensions = dimensions
+        self.configuration = configuration
         self.tokenizer = tokenizer
         self.functions = functions
         self.table = table
         self.directory = directory
-        self.computeUnits = computeUnits
-        self.visionComputeUnits = visionComputeUnits
-        self.audioComputeUnits = audioComputeUnits
-        self.maxPreparationMemory = maxPreparationMemory
-        self.idleUnload = idleUnload
-        let watcher = unloadOnMemoryPressure ? MemoryPressure() : nil
+        let watcher = configuration.unloadOnMemoryPressure ? MemoryPressure() : nil
         pressure = watcher
         if let watcher {
             watcher.start { [weak self] in
@@ -83,19 +121,41 @@ public actor Embedder {
     }
 
     @concurrent public static func load(
-        from directory: URL, dimensions: Dimensions = .d512, computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
-        visionComputeUnits: MLComputeUnits = .cpuAndGPU, audioComputeUnits: MLComputeUnits = .cpuAndNeuralEngine,
-        maxPreparationMemory: Int = 512 << 20, idleUnload: Duration? = nil, unloadOnMemoryPressure: Bool = true
+        from directory: URL, configuration: Configuration = .init()
     ) async throws -> Embedder {
-        try await ModelStore.prepare(.text, directory: directory)
+        try await ModelStore.compileIfNeeded(.text, directory: directory)
         let manifest = try Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName))
         let tokenizer = try GemmaTokenizer(url: directory.appendingPathComponent(ModelStore.tokenizerFile))
         let table = try TokenTable(url: directory.appendingPathComponent(ModelStore.tableFile))
         return Embedder(
-            dimensions: dimensions, tokenizer: tokenizer, functions: manifest.functions.sorted { $0.tokens < $1.tokens },
-            table: table, directory: directory, computeUnits: computeUnits, visionComputeUnits: visionComputeUnits,
-            audioComputeUnits: audioComputeUnits, maxPreparationMemory: maxPreparationMemory, idleUnload: idleUnload,
-            unloadOnMemoryPressure: unloadOnMemoryPressure)
+            configuration: configuration, tokenizer: tokenizer, functions: manifest.functions.sorted { $0.tokens < $1.tokens },
+            table: table, directory: directory)
+    }
+
+    @concurrent public static func load(
+        for capabilities: [Capability],
+        from remote: URL = ModelStore.defaultSource,
+        in directory: URL = ModelStore.defaultDirectory,
+        configuration: Configuration = .init(),
+        preload: Bool = false,
+        session: URLSession? = nil,
+        headers: [String: String] = [:],
+        progress: (@Sendable (ModelStore.SetupStep) -> Void)? = nil
+    ) async throws -> Embedder {
+        if !ModelStore.isReady(capabilities, in: directory) {
+            try await ModelStore.prepare(
+                capabilities, from: remote, to: directory, configuration: configuration,
+                session: session, headers: headers, progress: progress)
+        }
+        let embedder = try await load(from: directory, configuration: configuration)
+        if preload {
+            try await embedder.load(capabilities)
+        }
+        return embedder
+    }
+
+    @concurrent public static func pageCount(ofPDFAt url: URL) async throws -> Int {
+        try ImageSource.pageCount(at: url)
     }
 
     @concurrent public func embed(_ input: Input) async throws -> [Float] {
@@ -115,13 +175,22 @@ public actor Embedder {
         return try tokens(in: Item(input), upTo: limit + 1) > limit
     }
 
-    @concurrent public func pageCount(ofPDFAt url: URL) async throws -> Int {
-        try ImageSource.pageCount(at: url)
+    nonisolated var functionNames: [String] { functions.map(\.name) }
+
+    public nonisolated var installedResources: Set<Resource> {
+        var resources = Set(
+            functions.filter {
+                FileManager.default.fileExists(atPath: ModelStore.compiledURL(size: $0.name, in: directory).path)
+            }.map { Resource.text(tokens: $0.tokens) }
+        )
+        if ModelStore.isInstalled(.vision, in: directory) { resources.insert(.vision) }
+        if ModelStore.isInstalled(.audio, in: directory) { resources.insert(.audio) }
+        return resources
     }
 
-    public nonisolated var functionNames: [String] { functions.map(\.name) }
-
-    public var largestLoadedSize: Int? { try? largestAvailable(Set(loadedFunctions)) }
+    public var loadedResources: Set<Resource> {
+        Set(loadedKeys.compactMap { resource(for: $0) })
+    }
 
     nonisolated var installedFunctions: Set<String> {
         Set(functions.map(\.name).filter {
@@ -165,8 +234,30 @@ public actor Embedder {
         return jobs
     }
 
-    @concurrent public func load(_ names: [String]? = nil) async throws {
-        let keys = try selectedKeys(names)
+    @concurrent public func load(resources: [Resource]) async throws {
+        let keys = try resources.map(key(for:))
+        try await load(keys: keys)
+    }
+
+    public func unload(resources: [Resource]) {
+        let keys = resources.compactMap { try? key(for: $0) }
+        unload(keys: keys)
+    }
+
+    public func unload() {
+        unload(keys: loadedKeys)
+    }
+
+    @concurrent func load(names: [String]? = nil) async throws {
+        try await load(keys: try selectedKeys(names))
+    }
+
+    func unload(names: [String]? = nil) {
+        let keys = names.map { $0.compactMap { ModelKey(validating: $0, functions: functions) } } ?? loadedKeys
+        unload(keys: keys)
+    }
+
+    @concurrent private func load(keys: [ModelKey]) async throws {
         try await withThrowingTaskGroup(of: Void.self) { group in
             for key in keys {
                 group.addTask {
@@ -181,8 +272,7 @@ public actor Embedder {
         }
     }
 
-    public func unload(_ names: [String]? = nil) {
-        let keys = names.map { $0.compactMap { ModelKey(validating: $0, functions: functions) } } ?? loadedKeys
+    private func unload(keys: [ModelKey]) {
         let released = keys.compactMap(evict)
         pruneRope()
         syncIdleTimer()
@@ -190,15 +280,33 @@ public actor Embedder {
         Task.detached(priority: .utility) { withExtendedLifetime(released) {} }
     }
 
-    public var loadedFunctions: [String] {
-        loadedKeys.map(\.name).sorted()
-    }
-
-    private var loadedKeys: [ModelKey] {
+    var loadedKeys: [ModelKey] {
         var keys = textModels.keys.map(ModelKey.text)
         if visionTask != nil { keys.append(.vision) }
         if audioTask != nil { keys.append(.audio) }
         return keys
+    }
+
+    private nonisolated func key(for resource: Resource) throws -> ModelKey {
+        switch resource {
+        case .text(let tokens):
+            guard let function = functions.first(where: { $0.tokens == tokens }) else {
+                throw GemmbeddingsError.invalidAsset("no text model for \(tokens) tokens; available: \(functions.map(\.tokens))")
+            }
+            return .text(function.name)
+        case .vision:
+            return .vision
+        case .audio:
+            return .audio
+        }
+    }
+
+    private nonisolated func resource(for key: ModelKey) -> Resource? {
+        switch key {
+        case .text(let name): functions.first { $0.name == name }.map { .text(tokens: $0.tokens) }
+        case .vision: .vision
+        case .audio: .audio
+        }
     }
 
     private func evict(_ key: ModelKey) -> (any Sendable)? {

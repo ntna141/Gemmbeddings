@@ -1,0 +1,24 @@
+Gemmbeddings
+
+Sources/Gemmbeddings/GemmaTokenizer.swift is adapted from
+FluidInference/FluidUse (EmbeddingGemma2Tokenizer.swift, commit b51f7ad),
+licensed under the Apache License, Version 2.0.
+https://github.com/FluidInference/FluidUse
+
+The models this library runs are converted from google/embeddinggemma-2
+by Google DeepMind, licensed under the Apache License, Version 2.0.
+https://huggingface.co/google/embeddinggemma-2
+
+Test fixtures
+
+Tests/GemmbeddingsTests/Fixtures/images/photo.png and wide.png are resized
+and cropped from "china.jpg" as distributed with scikit-learn.
+Some rights reserved by danielbuechele, CC BY 2.0.
+https://www.flickr.com/photos/danielbuechele/6061409035/
+https://creativecommons.org/licenses/by/2.0/
+
+Tests/GemmbeddingsTests/Fixtures/images/tall.png and tiny.png are cropped
+and resized from "flower.jpg" as distributed with scikit-learn.
+Some rights reserved by vultilion, CC BY 2.0.
+https://www.flickr.com/photos/vultilion/6056698931/
+https://creativecommons.org/licenses/by/2.0/

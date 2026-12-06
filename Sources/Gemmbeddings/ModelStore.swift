@@ -96,15 +96,39 @@ public enum ModelStore {
     private static let weightsInPackage = "Data/com.apple.CoreML/weights/weight.bin"
     private static let weightsWhenCompiled = "weights/weight.bin"
 
+    public static let defaultSource = URL(
+        string: "https://huggingface.co/nl1cs/gemmbeddings-text/resolve/main"
+    )!
+
+    public static var defaultDirectory: URL {
+        URL.applicationSupportDirectory.appending(path: "Gemmbeddings", directoryHint: .isDirectory)
+    }
+
     public typealias Progress = @Sendable (_ file: String, _ completed: Int64, _ total: Int64) -> Void
 
     public enum SetupStep: Sendable, Equatable {
-        case downloading(Double)
+        case downloading(completedBytes: Int64, totalBytes: Int64)
         case preparing
+
+        public var fraction: Double {
+            switch self {
+            case .downloading(let completed, let total):
+                total > 0 ? min(max(Double(completed) / Double(total), 0), 1) : 0
+            case .preparing:
+                1
+            }
+        }
     }
 
     public static func isInstalled(_ component: Component = .text, in root: URL) -> Bool {
         isInstalled(component, packages: nil, in: root)
+    }
+
+    public static func isInstalled(_ capabilities: [Capability], in directory: URL) -> Bool {
+        guard let needed = models(for: capabilities, in: directory) else { return false }
+        return components(for: capabilities).allSatisfy {
+            isInstalled($0, packages: packages($0, needed), in: directory)
+        }
     }
 
     static func isInstalled(_ component: Component, packages wanted: [String]?, in root: URL) -> Bool {
@@ -121,7 +145,7 @@ public enum ModelStore {
             && (wanted ?? manifest.packages).allSatisfy { compiledStamp($0, in: directory) == manifest.stamp(of: $0) }
     }
 
-    public static func isSetUp(_ capabilities: [Capability], in directory: URL) -> Bool {
+    public static func isReady(_ capabilities: [Capability], in directory: URL) -> Bool {
         guard let needed = models(for: capabilities, in: directory),
               components(for: capabilities).allSatisfy({ isInstalled($0, packages: packages($0, needed), in: directory) }),
               let prepared = prepared(in: directory)
@@ -133,29 +157,28 @@ public enum ModelStore {
         component == .text ? models.subtracting([Embedder.visionModel, Embedder.audioModel]).sorted().map(package(size:)) : nil
     }
 
-    @concurrent public static func setUp(
-        _ capabilities: [Capability], from root: URL, to directory: URL, session: URLSession? = nil,
+    @concurrent public static func prepare(
+        _ capabilities: [Capability],
+        from root: URL = defaultSource,
+        to directory: URL = defaultDirectory,
+        configuration: Embedder.Configuration = .init(),
+        session: URLSession? = nil,
+        headers: [String: String] = [:],
         progress: (@Sendable (SetupStep) -> Void)? = nil
     ) async throws {
-        let models = models(for: capabilities, in: directory)
-        let pending = components(for: capabilities).filter { component in
-            !(component != .text || models != nil)
-                || !isInstalled(component, packages: models.flatMap { packages(component, $0) }, in: directory)
+        if isReady(capabilities, in: directory) { return }
+        try await download(capabilities, from: root, to: directory, session: session, headers: headers) { completed, total in
+            progress?(.downloading(completedBytes: completed, totalBytes: total))
         }
-        for (index, component) in pending.enumerated() {
-            try await download(component, functions: capabilities, from: root, to: directory, session: session) {
-                _, completed, total in
-                let part = total > 0 ? Double(completed) / Double(total) : 0
-                progress?(.downloading((Double(index) + part) / Double(pending.count)))
-            }
-        }
-        progress?(.preparing)
-        let embedder = try await Embedder.load(from: directory)
         let targets = Self.models(for: capabilities, in: directory) ?? []
         var warmed = prepared(in: directory) ?? []
-        for name in targets.sorted() where !warmed.contains(name) {
-            try await embedder.load([name])
-            await embedder.unload([name])
+        let unwarmed = targets.sorted().filter { !warmed.contains($0) }
+        guard !unwarmed.isEmpty else { return }
+        progress?(.preparing)
+        let embedder = try await Embedder.load(from: directory, configuration: configuration)
+        for name in unwarmed {
+            try await embedder.load(names: [name])
+            await embedder.unload(names: [name])
             warmed.insert(name)
             try record(warmed, in: directory)
         }
@@ -226,91 +249,173 @@ public enum ModelStore {
     }
 
     @concurrent public static func download(
-        _ component: Component = .text, from root: URL, to rootDirectory: URL, session: URLSession? = nil,
+        _ component: Component = .text,
+        from root: URL = defaultSource,
+        to rootDirectory: URL = defaultDirectory,
+        session: URLSession? = nil,
+        headers: [String: String] = [:],
         progress: Progress? = nil
     ) async throws {
-        try await download(component, functions: nil, from: root, to: rootDirectory, session: session) { file, completed, total in
-            progress?(file, completed, total)
+        try await DirectoryGate.downloads.run(rootDirectory.standardizedFileURL) {
+            guard let plan = try await makeDownloadPlan(
+                component, capabilities: nil, from: root, to: rootDirectory, session: session, headers: headers
+            ) else { return }
+            defer { try? FileManager.default.removeItem(at: plan.remoteManifest) }
+            let tracker = FileProgress(total: plan.totalBytes) { path, completed, total in
+                progress?(path, completed, total)
+            }
+            for file in plan.existing {
+                await tracker.update(file.path, bytes: file.size)
+            }
+            try await executeDownload(plan, keyPrefix: "", session: session, headers: headers, tracker: tracker)
         }
     }
 
-    @concurrent private static func download(
-        _ component: Component, functions capabilities: [Capability]?, from root: URL, to rootDirectory: URL,
-        session: URLSession?, progress: (@Sendable (String, Int64, Int64) async -> Void)?
+    @concurrent public static func download(
+        _ capabilities: [Capability],
+        from root: URL = defaultSource,
+        to rootDirectory: URL = defaultDirectory,
+        session: URLSession? = nil,
+        headers: [String: String] = [:],
+        progress: (@Sendable (_ completedBytes: Int64, _ totalBytes: Int64) -> Void)? = nil
     ) async throws {
-        let directory = component.directory(in: rootDirectory)
-        try await DirectoryGate.downloads.run(directory.standardizedFileURL) {
-            try await performDownload(
-                component, functions: capabilities, from: root, to: rootDirectory, session: session, progress: progress
-            )
+        if isInstalled(capabilities, in: rootDirectory) { return }
+        try await DirectoryGate.downloads.run(rootDirectory.standardizedFileURL) {
+            let existingModels = models(for: capabilities, in: rootDirectory)
+            let pending = components(for: capabilities).filter { component in
+                if component == .text {
+                    guard let existingModels else { return true }
+                    return !isInstalled(.text, packages: packages(.text, existingModels), in: rootDirectory)
+                }
+                return !isInstalled(component, packages: nil, in: rootDirectory)
+            }
+            guard !pending.isEmpty else { return }
+            var plans: [DownloadPlan] = []
+            defer {
+                for plan in plans {
+                    try? FileManager.default.removeItem(at: plan.remoteManifest)
+                }
+            }
+            for component in pending {
+                if let plan = try await makeDownloadPlan(
+                    component, capabilities: capabilities, from: root, to: rootDirectory, session: session, headers: headers
+                ) {
+                    plans.append(plan)
+                }
+            }
+            guard !plans.isEmpty else { return }
+            let totalBytes = plans.reduce(Int64(0)) { $0 + $1.totalBytes }
+            let tracker = FileProgress(total: totalBytes) { _, completed, total in
+                progress?(completed, total)
+            }
+            for plan in plans {
+                let prefix = "\(plan.component.rawValue)/"
+                for file in plan.existing {
+                    await tracker.update(prefix + file.path, bytes: file.size)
+                }
+            }
+            for plan in plans {
+                try await executeDownload(
+                    plan, keyPrefix: "\(plan.component.rawValue)/", session: session, headers: headers, tracker: tracker)
+            }
         }
     }
 
-    @concurrent private static func performDownload(
-        _ component: Component, functions capabilities: [Capability]?, from root: URL, to rootDirectory: URL,
-        session: URLSession?, progress: (@Sendable (String, Int64, Int64) async -> Void)?
-    ) async throws {
+    private struct DownloadPlan: Sendable {
+        let component: Component
+        let base: URL
+        let directory: URL
+        let manifestURL: URL
+        let remoteManifest: URL
+        let existing: [Manifest.File]
+        let missing: [Manifest.File]
+        let totalBytes: Int64
+    }
+
+    @concurrent private static func makeDownloadPlan(
+        _ component: Component, capabilities: [Capability]?, from root: URL, to rootDirectory: URL,
+        session: URLSession?, headers: [String: String]
+    ) async throws -> DownloadPlan? {
         let base = component.directory(in: root)
         let directory = component.directory(in: rootDirectory)
         let manager = FileManager.default
         try manager.createDirectory(at: directory, withIntermediateDirectories: true)
         let manifestURL = directory.appendingPathComponent(Manifest.fileName)
-        let remote = try await fetch(base.appendingPathComponent(Manifest.fileName), session: session ?? .shared)
-        defer { try? manager.removeItem(at: remote) }
-        let manifest = try Manifest(contentsOf: remote)
-        let wanted =
-            if component == .text, let capabilities {
-                packages(.text, models(for: capabilities, in: manifest)) ?? manifest.packages
-            } else {
-                manifest.packages
+        let remote = try await fetch(base.appendingPathComponent(Manifest.fileName), headers: headers, session: session ?? .shared)
+        do {
+            let manifest = try Manifest(contentsOf: remote)
+            let wanted =
+                if component == .text, let capabilities {
+                    packages(.text, models(for: capabilities, in: manifest)) ?? manifest.packages
+                } else {
+                    manifest.packages
+                }
+            let unchanged = (try? Manifest(contentsOf: manifestURL)) == manifest
+            if unchanged, isInstalled(component, packages: wanted, in: rootDirectory) {
+                try? manager.removeItem(at: remote)
+                return nil
             }
-        let unchanged = (try? Manifest(contentsOf: manifestURL)) == manifest
-        if unchanged, isInstalled(component, packages: wanted, in: rootDirectory) { return }
-        if !unchanged { try? manager.removeItem(at: verifiedMarker(in: directory)) }
+            if !unchanged { try? manager.removeItem(at: verifiedMarker(in: directory)) }
 
-        let needed = manifest.shared + wanted
-            .filter { !unchanged || compiledStamp($0, in: directory) != manifest.stamp(of: $0) }
-            .flatMap(manifest.files(in:))
-        let total = needed.reduce(0) { $0 + $1.size }
-        let tracker = FileProgress(total: total, report: progress)
-        var missing: [Manifest.File] = []
-        for file in needed {
-            let destination = directory.appendingPathComponent(file.path)
-            if manager.fileExists(atPath: destination.path), try await checksum(of: destination) == file.sha256 {
-                await tracker.update(file.path, bytes: file.size)
-            } else {
-                missing.append(file)
+            let needed = manifest.shared + wanted
+                .filter { !unchanged || compiledStamp($0, in: directory) != manifest.stamp(of: $0) }
+                .flatMap(manifest.files(in:))
+            let total = needed.reduce(Int64(0)) { $0 + $1.size }
+            var existing: [Manifest.File] = []
+            var missing: [Manifest.File] = []
+            for file in needed {
+                let destination = directory.appendingPathComponent(file.path)
+                if manager.fileExists(atPath: destination.path), try await checksum(of: destination) == file.sha256 {
+                    existing.append(file)
+                } else {
+                    missing.append(file)
+                }
             }
+            return DownloadPlan(
+                component: component, base: base, directory: directory, manifestURL: manifestURL,
+                remoteManifest: remote, existing: existing, missing: missing, totalBytes: total)
+        } catch {
+            try? manager.removeItem(at: remote)
+            throw error
         }
+    }
+
+    @concurrent private static func executeDownload(
+        _ plan: DownloadPlan, keyPrefix: String, session: URLSession?, headers: [String: String], tracker: FileProgress
+    ) async throws {
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for file in missing {
+            for file in plan.missing {
                 group.addTask {
-                    let url = base.appendingPathComponent(file.path)
+                    let url = plan.base.appendingPathComponent(file.path)
+                    let key = keyPrefix + file.path
                     let temporary =
                         if let session {
-                            try await fetch(url, session: session)
+                            try await fetch(url, headers: headers, session: session)
                         } else {
-                            try await BackgroundDownloader.shared.file(at: url) { await tracker.update(file.path, bytes: $0) }
+                            try await BackgroundDownloader.shared.file(at: url, headers: headers) {
+                                await tracker.update(key, bytes: $0)
+                            }
                         }
                     defer { try? FileManager.default.removeItem(at: temporary) }
                     let actual = try await checksum(of: temporary)
                     guard actual == file.sha256 else {
                         throw GemmbeddingsError.downloadFailed("\(file.path): checksum \(actual), expected \(file.sha256)")
                     }
-                    let destination = directory.appendingPathComponent(file.path)
+                    let destination = plan.directory.appendingPathComponent(file.path)
                     let manager = FileManager.default
                     try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
                     if manager.fileExists(atPath: destination.path) { try manager.removeItem(at: destination) }
                     try manager.moveItem(at: temporary, to: destination)
-                    await tracker.update(file.path, bytes: file.size)
+                    await tracker.update(key, bytes: file.size)
                 }
             }
             try await group.waitForAll()
         }
-        if manager.fileExists(atPath: manifestURL.path) { try manager.removeItem(at: manifestURL) }
-        try manager.copyItem(at: remote, to: manifestURL)
-        try await prepare(component, directory: directory)
-        finish(component, directory: directory)
+        let manager = FileManager.default
+        if manager.fileExists(atPath: plan.manifestURL.path) { try manager.removeItem(at: plan.manifestURL) }
+        try manager.copyItem(at: plan.remoteManifest, to: plan.manifestURL)
+        try await compileIfNeeded(plan.component, directory: plan.directory)
+        finish(plan.component, directory: plan.directory)
     }
 
     public static func handleBackgroundEvents(
@@ -330,7 +435,7 @@ public enum ModelStore {
                 throw GemmbeddingsError.invalidAsset("\(file.path): checksum \(actual), expected \(file.sha256)")
             }
         }
-        try await prepare(component, directory: directory)
+        try await compileIfNeeded(component, directory: directory)
         finish(component, directory: directory)
     }
 
@@ -365,7 +470,7 @@ public enum ModelStore {
         directory.appendingPathComponent(String(package.dropLast(".mlpackage".count)) + ".mlmodelc")
     }
 
-    static func prepare(_ component: Component, directory: URL) async throws {
+    static func compileIfNeeded(_ component: Component, directory: URL) async throws {
         try await DirectoryGate.compiles.run(directory.standardizedFileURL) {
             try await compile(component, directory: directory)
         }
@@ -430,9 +535,12 @@ public enum ModelStore {
         directory.appendingPathComponent(".gemmbeddings-verified")
     }
 
-    private static func fetch(_ url: URL, session: URLSession) async throws -> URL {
+    private static func fetch(_ url: URL, headers: [String: String], session: URLSession) async throws -> URL {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
         let (temporary, response) = try await session.download(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             try? FileManager.default.removeItem(at: temporary)
