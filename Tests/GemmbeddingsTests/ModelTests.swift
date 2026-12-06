@@ -40,8 +40,8 @@ actor Shared {
 
     func full() async throws -> Embedder {
         if let embedder { return embedder }
-        let loaded = try await Embedder.load(from: modelDirectory!, dimensions: .d768)
-        try await loaded.load()
+        let loaded = try await Embedder.load(from: modelDirectory!, configuration: .init(dimensions: .d768))
+        try await loaded.load(.documents)
         embedder = loaded
         return loaded
     }
@@ -77,10 +77,10 @@ struct ModelTests {
     }
 
     @Test func documentsCanLoadJustTheSizeTheyNeed() async throws {
-        for (tokens, size) in [(64, "embed_64"), (65, "embed_80"), (500, "embed_512"), (5000, "embed_1152")] {
+        for (tokens, expected) in [(64, 64), (65, 80), (500, 512), (5000, 1152)] {
             let embedder = try await Embedder.load(from: modelDirectory!)
             try await embedder.load(.documentsUpTo(tokens))
-            #expect(await embedder.loadedFunctions == [size])
+            #expect(await embedder.loadedResources == [.text(tokens: expected)])
         }
     }
 
@@ -92,27 +92,28 @@ struct ModelTests {
         try? FileManager.default.removeItem(at: record)
         let nowhere = URL(fileURLWithPath: "/nonexistent")
         let uses: [Capability] = [.queries, .documentsUpTo(500)]
-        #expect(!ModelStore.isSetUp(uses, in: copy))
+        #expect(ModelStore.isInstalled(uses, in: copy))
+        #expect(!ModelStore.isReady(uses, in: copy))
 
         let steps = Mutex<[ModelStore.SetupStep]>([])
-        try await ModelStore.setUp(uses, from: nowhere, to: copy) { step in steps.withLock { $0.append(step) } }
+        try await ModelStore.prepare(uses, from: nowhere, to: copy) { step in steps.withLock { $0.append(step) } }
         #expect(steps.withLock { $0 } == [.preparing])
         #expect(try String(contentsOf: record, encoding: .utf8).split(separator: "\n").dropFirst() == ["embed_512", "embed_64"])
-        #expect(ModelStore.isSetUp(uses, in: copy))
-        #expect(ModelStore.isSetUp([.queries], in: copy))
-        #expect(!ModelStore.isSetUp([.documents], in: copy))
-        #expect(!ModelStore.isSetUp([.queries, .audio], in: copy))
+        #expect(ModelStore.isReady(uses, in: copy))
+        #expect(ModelStore.isReady([.queries], in: copy))
+        #expect(!ModelStore.isReady([.documents], in: copy))
+        #expect(!ModelStore.isReady([.queries, .audio], in: copy))
 
-        try await ModelStore.setUp([.documentsUpTo(70)], from: nowhere, to: copy)
-        #expect(ModelStore.isSetUp(uses + [.documentsUpTo(70)], in: copy))
+        try await ModelStore.prepare([.documentsUpTo(70)], from: nowhere, to: copy)
+        #expect(ModelStore.isReady(uses + [.documentsUpTo(70)], in: copy))
 
         let current = try String(contentsOf: record, encoding: .utf8)
         try current.replacingOccurrences(of: ProcessInfo.processInfo.operatingSystemVersionString, with: "an older system")
             .write(to: record, atomically: true, encoding: .utf8)
-        #expect(!ModelStore.isSetUp(uses, in: copy))
-        try await ModelStore.setUp(uses, from: nowhere, to: copy)
-        #expect(ModelStore.isSetUp(uses, in: copy))
-        #expect(!ModelStore.isSetUp([.documentsUpTo(70)], in: copy))
+        #expect(!ModelStore.isReady(uses, in: copy))
+        try await ModelStore.prepare(uses, from: nowhere, to: copy)
+        #expect(ModelStore.isReady(uses, in: copy))
+        #expect(!ModelStore.isReady([.documentsUpTo(70)], in: copy))
     }
 
     @Test func singleEmbeddingsMatchReference() async throws {
@@ -155,8 +156,8 @@ struct ModelTests {
     }
 
     @Test func queryFindsItsDocument() async throws {
-        let embedder = try await Embedder.load(from: modelDirectory!, dimensions: .d512)
-        try await embedder.load()
+        let embedder = try await Embedder.load(from: modelDirectory!, configuration: .init(dimensions: .d512))
+        try await embedder.load(.documents)
         let documents = [
             "The northern lights are caused by charged particles from the sun.",
             "Invoice from Bright Smile Dental: cleaning and x-rays, $240, due March 3.",
@@ -194,22 +195,23 @@ struct ModelTests {
 
     @Test func loadsOnDemandAndCanBeUnloaded() async throws {
         let embedder = try await Embedder.load(from: modelDirectory!)
-        let (short, long) = (embedder.functions[0].name, embedder.functions.last!.name)
-        #expect(await embedder.loadedFunctions.isEmpty)
+        let short = Embedder.Resource.text(tokens: embedder.functions[0].tokens)
+        let long = Embedder.Resource.text(tokens: embedder.functions.last!.tokens)
+        #expect(await embedder.loadedResources.isEmpty)
 
         let query = try await embedder.embed(.query("dentist invoice"))
-        #expect(await embedder.loadedFunctions == [short])
+        #expect(await embedder.loadedResources == [short])
 
         let document = String(repeating: "invoice line item ", count: 400)
         _ = try await embedder.embed(.document(document))
-        #expect(await embedder.loadedFunctions.contains(long))
+        #expect(await embedder.loadedResources.contains(long))
 
-        await embedder.unload([short])
-        #expect(await !embedder.loadedFunctions.contains(short))
+        await embedder.unload(resources: [short])
+        #expect(await !embedder.loadedResources.contains(short))
         #expect(cosine(try await embedder.embed(.query("dentist invoice")), query) >= 0.9995)
 
         await embedder.unload()
-        #expect(await embedder.loadedFunctions.isEmpty)
+        #expect(await embedder.loadedResources.isEmpty)
     }
 
     @Test func longQueriesAreCutToAvailableSize() async throws {
@@ -284,8 +286,8 @@ struct DownloadTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasSuffix(".mlpackage") }.isEmpty)
         try await ModelStore.download(from: downloadURL!, to: directory)
 
-        let embedder = try await Embedder.load(from: directory, dimensions: .d768)
-        try await embedder.load()
+        let embedder = try await Embedder.load(from: directory, configuration: .init(dimensions: .d768))
+        try await embedder.load(.documents)
         for fixture in try loadFixtures() {
             guard let reference = fixture.embedding else { continue }
             let vector = try await embedder.embed(.text(fixture.text, prompt: fixture.prompt))
@@ -297,28 +299,34 @@ struct DownloadTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("gemmbeddings-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         let uses: [Capability] = [.queries, .documentsUpTo(500)]
-        #expect(!ModelStore.isSetUp(uses, in: directory))
+        #expect(!ModelStore.isInstalled(uses, in: directory))
+        #expect(!ModelStore.isReady(uses, in: directory))
 
         let steps = Mutex<[ModelStore.SetupStep]>([])
-        try await ModelStore.setUp(uses, from: downloadURL!, to: directory) { step in steps.withLock { $0.append(step) } }
+        try await ModelStore.prepare(uses, from: downloadURL!, to: directory) { step in steps.withLock { $0.append(step) } }
         let seen = steps.withLock { $0 }
         #expect(seen.last == .preparing)
-        #expect(seen.dropLast().last == .downloading(1))
-        #expect(ModelStore.isSetUp(uses, in: directory))
-        #expect(!ModelStore.isInstalled(in: directory))
+        #expect(seen.dropLast().last?.fraction == 1)
+        #expect(ModelStore.isInstalled(uses, in: directory))
+        #expect(ModelStore.isReady(uses, in: directory))
+        #expect(!ModelStore.isInstalled(.text, in: directory))
         let compiled = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasSuffix(".mlmodelc") }.sorted()
         #expect(compiled == ["GemmbeddingsText.embed_512.mlmodelc", "GemmbeddingsText.embed_64.mlmodelc"])
 
         let embedder = try await Embedder.load(from: directory)
+        #expect(embedder.installedResources == [.text(tokens: 64), .text(tokens: 512)])
         try await embedder.load(.queries)
         #expect(try await embedder.embed(.query("anything")).count == 512)
-        await #expect(throws: GemmbeddingsError.notInstalled("embed_80")) { try await embedder.load(["embed_80"]) }
+        await #expect(throws: GemmbeddingsError.notInstalled("embed_80")) {
+            try await embedder.load(resources: [.text(tokens: 80)])
+        }
 
         let more = uses + [.documentsUpTo(70)]
-        #expect(!ModelStore.isSetUp(more, in: directory))
-        try await ModelStore.setUp(more, from: downloadURL!, to: directory)
-        #expect(ModelStore.isSetUp(more, in: directory))
+        #expect(!ModelStore.isReady(more, in: directory))
+        try await ModelStore.prepare(more, from: downloadURL!, to: directory)
+        #expect(ModelStore.isReady(more, in: directory))
         #expect(FileManager.default.fileExists(atPath: ModelStore.compiledURL(size: "embed_80", in: directory).path))
-        try await ModelStore.setUp(more, from: URL(fileURLWithPath: "/nonexistent"), to: directory)
+        let ready = try await Embedder.load(for: more, from: URL(fileURLWithPath: "/nonexistent"), in: directory)
+        #expect(try await ready.embed(.query("anything")).count == 512)
     }
 }

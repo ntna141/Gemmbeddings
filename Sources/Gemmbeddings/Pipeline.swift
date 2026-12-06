@@ -4,7 +4,7 @@ import Foundation
 import ImageIO
 
 public enum Truncation: Sendable, Hashable {
-    case toLoadedSize
+    case toInstalledSize
     case toModelMax
     case none
 }
@@ -15,43 +15,45 @@ public struct Input: Sendable {
     public var detail: ImageDetail
     public var truncation: Truncation
 
-    public init(_ parts: [Part], prompt: Prompt = .none, detail: ImageDetail = .auto, truncation: Truncation = .toModelMax) {
+    public init(
+        _ parts: [Part], prompt: Prompt = .none, detail: ImageDetail = .auto, truncation: Truncation = .toInstalledSize
+    ) {
         self.parts = parts
         self.prompt = prompt
         self.detail = detail
         self.truncation = truncation
     }
 
-    public static func query(_ text: String) -> Input {
-        Input([.text(text)], prompt: .searchQuery, truncation: .toLoadedSize)
+    public static func query(_ text: String, truncation: Truncation = .toInstalledSize) -> Input {
+        Input([.text(text)], prompt: .searchQuery, truncation: truncation)
     }
 
-    public static func document(_ text: String, title: String? = nil) -> Input {
-        Input([.text(text)], prompt: .document(title: title))
+    public static func document(_ text: String, title: String? = nil, truncation: Truncation = .toInstalledSize) -> Input {
+        Input([.text(text)], prompt: .document(title: title), truncation: truncation)
     }
 
-    public static func text(_ text: String, prompt: Prompt) -> Input {
-        Input([.text(text)], prompt: prompt)
+    public static func text(_ text: String, prompt: Prompt, truncation: Truncation = .toInstalledSize) -> Input {
+        Input([.text(text)], prompt: prompt, truncation: truncation)
     }
 
-    public static func image(_ url: URL, detail: ImageDetail = .auto) -> Input {
-        Input([.imageFile(url)], detail: detail)
+    public static func image(_ url: URL, detail: ImageDetail = .auto, truncation: Truncation = .toInstalledSize) -> Input {
+        Input([.imageFile(url)], detail: detail, truncation: truncation)
     }
 
-    public static func image(_ image: CGImage, detail: ImageDetail = .auto) -> Input {
-        Input([.image(image)], detail: detail)
+    public static func image(_ image: CGImage, detail: ImageDetail = .auto, truncation: Truncation = .toInstalledSize) -> Input {
+        Input([.image(image)], detail: detail, truncation: truncation)
     }
 
-    public static func pdfPage(_ url: URL, page: Int, detail: ImageDetail = .auto) -> Input {
-        Input([.pdfPage(url, page: page)], detail: detail)
+    public static func pdfPage(_ url: URL, page: Int, detail: ImageDetail = .auto, truncation: Truncation = .toInstalledSize) -> Input {
+        Input([.pdfPage(url, page: page)], detail: detail, truncation: truncation)
     }
 
-    public static func audio(_ url: URL) -> Input {
-        Input([.audioFile(url)])
+    public static func audio(_ url: URL, truncation: Truncation = .toInstalledSize) -> Input {
+        Input([.audioFile(url)], truncation: truncation)
     }
 
-    public static func audio(samples: [Float], sampleRate: Double) -> Input {
-        Input([.audio(samples, sampleRate: sampleRate)])
+    public static func audio(samples: [Float], sampleRate: Double, truncation: Truncation = .toInstalledSize) -> Input {
+        Input([.audio(samples, sampleRate: sampleRate)], truncation: truncation)
     }
 }
 
@@ -367,7 +369,7 @@ extension Embedder {
     }
 
     nonisolated func limit(for truncation: Truncation, available: Set<String>) throws -> Int {
-        truncation == .toLoadedSize ? try largestAvailable(available) : maxTokens
+        truncation == .toInstalledSize ? try largestAvailable(available) : maxTokens
     }
 
     nonisolated func sequence(for item: Item, soft: [SoftTokens], available: Set<String>) throws -> Sequence {

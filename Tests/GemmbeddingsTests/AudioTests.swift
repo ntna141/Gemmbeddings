@@ -72,10 +72,10 @@ struct AudioTests {
         let url = try fixtureAudioURL("weather.wav")
         #expect(await !embedder.isLoaded(.audio))
         _ = try await embedder.embed(.audio(url))
-        #expect(await embedder.loadedFunctions.contains(Embedder.audioModel))
+        #expect(await embedder.loadedResources.contains(.audio))
         await embedder.unload(.audio)
         #expect(await !embedder.isLoaded(.audio))
-        #expect(await embedder.loadedFunctions.isEmpty)
+        #expect(await embedder.loadedResources.isEmpty)
     }
 
     @Test func audioTiming() async throws {

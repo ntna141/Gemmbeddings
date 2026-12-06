@@ -48,7 +48,9 @@ actor BackgroundDownloader {
         return created
     }
 
-    func file(at url: URL, progress handler: @escaping @Sendable (Int64) async -> Void) async throws -> URL {
+    func file(
+        at url: URL, headers: [String: String] = [:], progress handler: @escaping @Sendable (Int64) async -> Void
+    ) async throws -> URL {
         try Task.checkCancellation()
         if let staged = claimFinished(for: url) {
             return try Self.deliver(staged, count: 1)[0]
@@ -80,8 +82,14 @@ actor BackgroundDownloader {
                     task = running
                 } else if let data = resumeData.removeValue(forKey: url) {
                     task = session.downloadTask(withResumeData: data)
-                } else {
+                } else if headers.isEmpty {
                     task = session.downloadTask(with: url)
+                } else {
+                    var request = URLRequest(url: url)
+                    for (field, value) in headers {
+                        request.setValue(value, forHTTPHeaderField: field)
+                    }
+                    task = session.downloadTask(with: request)
                 }
                 task.taskDescription = url.absoluteString
                 let taskID = task.taskIdentifier

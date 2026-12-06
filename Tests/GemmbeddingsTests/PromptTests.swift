@@ -138,3 +138,22 @@ import Testing
     #expect(try Data(contentsOf: claimed) == Data("downloaded in background".utf8))
     #expect(!FileManager.default.fileExists(atPath: staged.path))
 }
+
+@Test func setupStepFractionComputesProgress() {
+    #expect(ModelStore.SetupStep.downloading(completedBytes: 0, totalBytes: 0).fraction == 0)
+    #expect(ModelStore.SetupStep.downloading(completedBytes: 25, totalBytes: 100).fraction == 0.25)
+    #expect(ModelStore.SetupStep.downloading(completedBytes: 150, totalBytes: 100).fraction == 1)
+    #expect(ModelStore.SetupStep.preparing.fraction == 1)
+}
+
+@Test func inputFactoriesDefaultToInstalledTruncationAndAcceptOverrides() {
+    #expect(Input.query("q").truncation == .toInstalledSize)
+    #expect(Input.document("d").truncation == .toInstalledSize)
+    #expect(Input.document("d", truncation: .none).truncation == .none)
+    #expect(Input.text("t", prompt: .codeRetrieval, truncation: .toModelMax).truncation == .toModelMax)
+}
+
+@Test func resourcesSortTextByTokensThenVisionThenAudio() {
+    let resources: [Embedder.Resource] = [.audio, .text(tokens: 512), .vision, .text(tokens: 64)]
+    #expect(resources.sorted() == [.text(tokens: 64), .text(tokens: 512), .vision, .audio])
+}

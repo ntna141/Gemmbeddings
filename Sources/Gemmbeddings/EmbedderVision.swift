@@ -116,26 +116,55 @@ extension Embedder {
     static let audioFrames = 3000
 
     @concurrent public func load(_ capability: Capability) async throws {
-        try await load(requiredModels(for: capability))
+        try await load([capability])
+    }
+
+    @concurrent public func load(_ capabilities: [Capability]) async throws {
+        try await load(names: requiredModels(for: capabilities))
     }
 
     public func unload(_ capability: Capability) {
-        unload(requiredModels(for: capability))
+        unload([capability])
+    }
+
+    public func unload(_ capabilities: [Capability]) {
+        unload(names: requiredModels(for: capabilities))
     }
 
     public func isLoaded(_ capability: Capability) -> Bool {
-        let loaded = Set(loadedFunctions)
-        return requiredModels(for: capability).allSatisfy { loaded.contains($0) }
+        isLoaded([capability])
     }
 
-    private nonisolated func requiredModels(for capability: Capability) -> [String] {
-        var names = Self.textFunctions(for: capability, among: functions, installed: installedFunctions)
-        switch capability {
-        case .images, .imagesUpTo: names.append(Self.visionModel)
-        case .audio: names.append(Self.audioModel)
-        case .queries, .documents, .documentsUpTo: break
+    public func isLoaded(_ capabilities: [Capability]) -> Bool {
+        let loaded = Set(loadedKeys.map(\.name))
+        return requiredModels(for: capabilities).allSatisfy { loaded.contains($0) }
+    }
+
+    private nonisolated func requiredModels(for capabilities: [Capability]) -> [String] {
+        let installed = installedFunctions
+        var textModels = Set<String>()
+        var mediaModels = Set<String>()
+        var cappedImages: [ImageDetail] = []
+        for capability in capabilities {
+            switch capability {
+            case .imagesUpTo(let detail):
+                mediaModels.insert(Self.visionModel)
+                cappedImages.append(detail)
+            case .images:
+                mediaModels.insert(Self.visionModel)
+                textModels.formUnion(Self.textFunctions(for: .images, among: functions, installed: installed))
+            case .audio:
+                mediaModels.insert(Self.audioModel)
+                textModels.formUnion(Self.textFunctions(for: .audio, among: functions, installed: installed))
+            case .queries, .documents, .documentsUpTo:
+                textModels.formUnion(Self.textFunctions(for: capability, among: functions, installed: installed))
+            }
         }
-        return names
+        let available = installed.union(textModels)
+        for detail in cappedImages {
+            textModels.formUnion(Self.textFunctions(for: .imagesUpTo(detail), among: functions, installed: available))
+        }
+        return textModels.union(mediaModels).sorted()
     }
 
     static func textFunctions(
@@ -171,7 +200,7 @@ extension Embedder {
     static func loadAudioAssets(in directory: URL) async throws -> AudioAssets {
         guard ModelStore.isInstalled(.audio, in: directory) else { throw GemmbeddingsError.notInstalled("audio") }
         let folder = ModelStore.Component.audio.directory(in: directory)
-        try await ModelStore.prepare(.audio, directory: folder)
+        try await ModelStore.compileIfNeeded(.audio, directory: folder)
         let manifest = try Manifest(contentsOf: folder.appendingPathComponent(Manifest.fileName))
         guard let frames = manifest.frames else { throw GemmbeddingsError.invalidAsset("audio manifest has no frames") }
         return AudioAssets(
@@ -182,7 +211,7 @@ extension Embedder {
     static func loadVisionAssets(in directory: URL) async throws -> VisionAssets {
         guard ModelStore.isInstalled(.vision, in: directory) else { throw GemmbeddingsError.notInstalled("vision") }
         let folder = ModelStore.Component.vision.directory(in: directory)
-        try await ModelStore.prepare(.vision, directory: folder)
+        try await ModelStore.compileIfNeeded(.vision, directory: folder)
         let manifest = try Manifest(contentsOf: folder.appendingPathComponent(Manifest.fileName))
         guard let rows = manifest.positionRows, let budgets = manifest.budgets else {
             throw GemmbeddingsError.invalidAsset("vision manifest has no positionRows or budgets")
