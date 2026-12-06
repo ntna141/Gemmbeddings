@@ -44,8 +44,19 @@ public struct Input: Sendable {
         Input([.image(image)], detail: detail, truncation: truncation)
     }
 
+    public static func image(data: Data, detail: ImageDetail = .auto, truncation: Truncation = .toInstalledSize) -> Input {
+        Input([.imageData(data)], detail: detail, truncation: truncation)
+    }
+
     public static func pdfPage(_ url: URL, page: Int, detail: ImageDetail = .auto, truncation: Truncation = .toInstalledSize) -> Input {
         Input([.pdfPage(url, page: page)], detail: detail, truncation: truncation)
+    }
+
+    public static func pdfPages(
+        of url: URL, detail: ImageDetail = .auto, truncation: Truncation = .toInstalledSize
+    ) throws -> [Input] {
+        let count = try ImageSource.pageCount(at: url)
+        return (0..<count).map { .pdfPage(url, page: $0, detail: detail, truncation: truncation) }
     }
 
     public static func audio(_ url: URL, truncation: Truncation = .toInstalledSize) -> Input {
@@ -116,6 +127,7 @@ struct Item: Sendable {
             case .text(let text): .text(text)
             case .image(let image): .image(.image(image))
             case .imageFile(let url): .image(.file(url))
+            case .imageData(let data): .image(.data(data))
             case .pdfPage(let url, let index): .image(.pdfPage(url, index: index, pixels: pixels))
             case .audio(let samples, let rate): .audio(.samples(samples, sampleRate: rate))
             case .audioFile(let url): .audio(.file(url))
@@ -256,13 +268,14 @@ extension Embedder {
                     preparingBytes += cost.preparing
                     inputsBytes += cost.inputs
                     let detail = items[item].detail
+                    let truncation = items[item].truncation
                     group.addTask {
                         do {
                             try Task.checkCancellation()
                             let inputs: Prepared = try autoreleasepool {
                                 switch source {
                                 case .image(let image): .vision(try Self.prepare(image, detail: detail, maxBudget: maxImageBudget, assets: assets!))
-                                case .audio(let clip): .audio(try Self.prepare(clip, assets: audio!))
+                                case .audio(let clip): .audio(try Self.prepare(clip, truncation: truncation, assets: audio!))
                                 }
                             }
                             return .prepared(item: item, media: image, inputs, cost)
@@ -440,11 +453,20 @@ extension Embedder {
                     prefix = ""
                 }
                 guard let samples = clip.sampleCount() else { throw GemmbeddingsError.invalidAsset("could not read audio length") }
-                total += 2 + AudioFeatures.tokens(frames: min(AudioFeatures.validFrames(samples: samples), Self.audioFrames))
+                total += 2 + AudioFeatures.tokens(frames: AudioFeatures.validFrames(samples: samples))
             }
         }
         if !prefix.isEmpty { total += count(prefix) }
         return total
+    }
+
+    nonisolated func audioTruncates(in item: Item) throws -> Bool {
+        for element in item.elements {
+            guard case .audio(let clip) = element else { continue }
+            guard let samples = clip.sampleCount() else { throw GemmbeddingsError.invalidAsset("could not read audio length") }
+            if samples > AudioInput.maxSamples || AudioFeatures.validFrames(samples: samples) > Self.audioFrames { return true }
+        }
+        return false
     }
 
     nonisolated func maxImageBudget(for available: Set<String>) -> Int? {
@@ -495,8 +517,11 @@ extension Embedder {
         return try VisionInputs(image: try RGBImage(image), tokens: tokens, table: assets.positions)
     }
 
-    static func prepare(_ clip: AudioInput, assets: AudioAssets) throws -> AudioInputs {
-        try AudioInputs(samples: try clip.decode(), frames: assets.frames, filters: assets.filters)
+    static func prepare(_ clip: AudioInput, truncation: Truncation = .toInstalledSize, assets: AudioAssets) throws -> AudioInputs {
+        if truncation == .none, clip.exceeds(frames: assets.frames) {
+            throw GemmbeddingsError.tooLong(limit: AudioFeatures.tokens(frames: assets.frames))
+        }
+        return try AudioInputs(samples: try clip.decode(), frames: assets.frames, filters: assets.filters)
     }
 
     static func encodeAudio(_ model: MLModel, _ inputs: AudioInputs) async throws -> SoftTokens {

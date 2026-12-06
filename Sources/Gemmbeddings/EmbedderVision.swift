@@ -54,6 +54,7 @@ public enum Part: Sendable {
     case text(String)
     case image(CGImage)
     case imageFile(URL)
+    case imageData(Data)
     case pdfPage(URL, page: Int)
     case audio([Float], sampleRate: Double)
     case audioFile(URL)
@@ -62,12 +63,14 @@ public enum Part: Sendable {
 enum ImageInput: Sendable {
     case image(CGImage)
     case file(URL)
+    case data(Data)
     case pdfPage(URL, index: Int, pixels: Int)
 
     func decode() throws -> CGImage {
         switch self {
         case .image(let image): image
         case .file(let url): try ImageSource.image(at: url)
+        case .data(let data): try ImageSource.image(data: data)
         case .pdfPage(let url, let index, let pixels): try ImageSource.pdfPage(at: url, index: index, pixels: pixels)
         }
     }
@@ -77,13 +80,13 @@ enum ImageInput: Sendable {
         case .image(let image):
             return (image.width, image.height)
         case .file(let url):
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                  let width = properties[kCGImagePropertyPixelWidth] as? Int,
-                  let height = properties[kCGImagePropertyPixelHeight] as? Int
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
             else { return nil }
-            let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
-            return (5...8).contains(orientation) ? (height, width) : (width, height)
+            return ImageSource.pixelSize(of: source)
+        case .data(let data):
+            guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+            else { return nil }
+            return ImageSource.pixelSize(of: source)
         case .pdfPage(let url, let index, let pixels):
             guard let document = CGPDFDocument(url as CFURL), let page = document.page(at: index + 1) else { return nil }
             let box = page.getBoxRect(.cropBox)

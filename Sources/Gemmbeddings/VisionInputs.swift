@@ -106,16 +106,51 @@ struct RGBImage: @unchecked Sendable {
     func resized(width newWidth: Int, height newHeight: Int) -> RGBImage {
         if newWidth == width && newHeight == height && pixelStride == 3 && rowStride == width * 3 { return self }
         let horizontal = data.withUnsafeBytes { source in
-            Self.resample(
-                source, offsets: offsets, count: width, lines: height, lineStride: rowStride, step: pixelStride,
-                to: newWidth, outLineStride: newWidth * 3, outStep: 3)
+            Self.resampleHorizontal(
+                source, offsets: offsets, width: width, height: height, rowStride: rowStride, pixelStride: pixelStride,
+                to: newWidth)
         }
         let vertical = horizontal.withUnsafeBytes { source in
-            Self.resample(
-                source, offsets: (0, 1, 2), count: height, lines: newWidth, lineStride: 3, step: newWidth * 3,
-                to: newHeight, outLineStride: 3, outStep: newWidth * 3)
+            Self.resampleVertical(source, width: newWidth, height: height, to: newHeight)
         }
         return RGBImage(width: newWidth, height: newHeight, rgb: vertical)
+    }
+
+    private struct ResampleKernel {
+        let starts: [Int]
+        let offsets: [Int]
+        let counts: [Int]
+        let weights: [Float]
+
+        init(from count: Int, to newCount: Int) {
+            let scale = Double(count) / Double(newCount)
+            let filterScale = max(scale, 1)
+            let support = 2.0 * filterScale
+            var starts: [Int] = []
+            var offsets: [Int] = []
+            var counts: [Int] = []
+            var weights: [Float] = []
+            starts.reserveCapacity(newCount)
+            offsets.reserveCapacity(newCount)
+            counts.reserveCapacity(newCount)
+            weights.reserveCapacity(newCount * max(Int(support.rounded(.up)) * 2 + 2, 4))
+            for i in 0..<newCount {
+                let center = (Double(i) + 0.5) * scale
+                let low = max(Int(center - support + 0.5), 0)
+                let high = min(Int(center + support + 0.5), count)
+                var w = (low..<high).map { RGBImage.cubic((Double($0) - center + 0.5) / filterScale) }
+                let total = w.reduce(0, +)
+                if total != 0 { w = w.map { $0 / total } }
+                starts.append(low)
+                offsets.append(weights.count)
+                counts.append(w.count)
+                weights.append(contentsOf: w.map(Float.init))
+            }
+            self.starts = starts
+            self.offsets = offsets
+            self.counts = counts
+            self.weights = weights
+        }
     }
 
     private static func cubic(_ x: Double) -> Double {
@@ -126,46 +161,112 @@ struct RGBImage: @unchecked Sendable {
         return 0
     }
 
-    private static func resample(
-        _ src: UnsafeRawBufferPointer, offsets: (red: Int, green: Int, blue: Int), count: Int, lines: Int,
-        lineStride: Int, step: Int, to newCount: Int, outLineStride: Int, outStep: Int
+    private static func resampleHorizontal(
+        _ src: UnsafeRawBufferPointer, offsets: (red: Int, green: Int, blue: Int), width: Int, height: Int,
+        rowStride: Int, pixelStride: Int, to newWidth: Int
     ) -> Data {
-        let scale = Double(count) / Double(newCount)
-        let filterScale = max(scale, 1)
-        let support = 2.0 * filterScale
-        var starts = [Int](repeating: 0, count: newCount)
-        var weights: [[Float]] = []
-        weights.reserveCapacity(newCount)
-        for i in 0..<newCount {
-            let center = (Double(i) + 0.5) * scale
-            let low = max(Int(center - support + 0.5), 0)
-            let high = min(Int(center + support + 0.5), count)
-            var w = (low..<high).map { cubic((Double($0) - center + 0.5) / filterScale) }
-            let total = w.reduce(0, +)
-            if total != 0 { w = w.map { $0 / total } }
-            starts[i] = low
-            weights.append(w.map(Float.init))
-        }
+        let kernel = ResampleKernel(from: width, to: newWidth)
         let bytes = src.bindMemory(to: UInt8.self)
-        var output = Data(count: newCount * lines * 3)
-        output.withUnsafeMutableBytes { raw in
-            let dst = raw.bindMemory(to: UInt8.self)
-            for line in 0..<lines {
-                let base = line * lineStride
-                let outBase = line * outLineStride
-                for i in 0..<newCount {
-                    var r: Float = 0, g: Float = 0, b: Float = 0
-                    var at = base + starts[i] * step
-                    for weight in weights[i] {
-                        r += weight * Float(bytes[at + offsets.red])
-                        g += weight * Float(bytes[at + offsets.green])
-                        b += weight * Float(bytes[at + offsets.blue])
-                        at += step
+        let outRowStride = newWidth * 3
+        var output = Data(count: outRowStride * height)
+        let rOff = offsets.red
+        let gOff = offsets.green
+        let bOff = offsets.blue
+        kernel.starts.withUnsafeBufferPointer { starts in
+            kernel.offsets.withUnsafeBufferPointer { wOffsets in
+                kernel.counts.withUnsafeBufferPointer { wCounts in
+                    kernel.weights.withUnsafeBufferPointer { weights in
+                        output.withUnsafeMutableBytes { raw in
+                            let dst = raw.bindMemory(to: UInt8.self)
+                            for y in 0..<height {
+                                let base = y * rowStride
+                                let outBase = y * outRowStride
+                                for x in 0..<newWidth {
+                                    var sum = SIMD4<Float>.zero
+                                    var at = base + starts[x] * pixelStride
+                                    let start = wOffsets[x]
+                                    let end = start + wCounts[x]
+                                    for k in start..<end {
+                                        let pixel = SIMD4<Float>(
+                                            Float(bytes[at + rOff]),
+                                            Float(bytes[at + gOff]),
+                                            Float(bytes[at + bOff]),
+                                            0)
+                                        sum += pixel * weights[k]
+                                        at += pixelStride
+                                    }
+                                    let o = outBase + x * 3
+                                    dst[o] = UInt8(clamping: Int((sum[0] + 0.5).rounded(.down)))
+                                    dst[o + 1] = UInt8(clamping: Int((sum[1] + 0.5).rounded(.down)))
+                                    dst[o + 2] = UInt8(clamping: Int((sum[2] + 0.5).rounded(.down)))
+                                }
+                            }
+                        }
                     }
-                    let o = outBase + i * outStep
-                    dst[o] = UInt8(clamping: Int((r + 0.5).rounded(.down)))
-                    dst[o + 1] = UInt8(clamping: Int((g + 0.5).rounded(.down)))
-                    dst[o + 2] = UInt8(clamping: Int((b + 0.5).rounded(.down)))
+                }
+            }
+        }
+        return output
+    }
+
+    private static func resampleVertical(
+        _ src: UnsafeRawBufferPointer, width: Int, height: Int, to newHeight: Int
+    ) -> Data {
+        let kernel = ResampleKernel(from: height, to: newHeight)
+        let bytes = src.bindMemory(to: UInt8.self)
+        let rowBytes = width * 3
+        var output = Data(count: rowBytes * newHeight)
+        var accum = [SIMD4<Float>](repeating: .zero, count: width)
+        kernel.starts.withUnsafeBufferPointer { starts in
+            kernel.offsets.withUnsafeBufferPointer { wOffsets in
+                kernel.counts.withUnsafeBufferPointer { wCounts in
+                    kernel.weights.withUnsafeBufferPointer { weights in
+                        accum.withUnsafeMutableBufferPointer { row in
+                            output.withUnsafeMutableBytes { raw in
+                                let dst = raw.bindMemory(to: UInt8.self)
+                                for y in 0..<newHeight {
+                                    let startRow = starts[y]
+                                    let wStart = wOffsets[y]
+                                    let tapCount = wCounts[y]
+                                    if tapCount == 0 {
+                                        for x in 0..<width { row[x] = .zero }
+                                    } else {
+                                        let firstBase = startRow * rowBytes
+                                        let w0 = weights[wStart]
+                                        for x in 0..<width {
+                                            let at = firstBase + x * 3
+                                            row[x] = SIMD4<Float>(
+                                                Float(bytes[at]),
+                                                Float(bytes[at + 1]),
+                                                Float(bytes[at + 2]),
+                                                0) * w0
+                                        }
+                                        for tap in 1..<tapCount {
+                                            let srcBase = (startRow + tap) * rowBytes
+                                            let w = weights[wStart + tap]
+                                            for x in 0..<width {
+                                                let at = srcBase + x * 3
+                                                let pixel = SIMD4<Float>(
+                                                    Float(bytes[at]),
+                                                    Float(bytes[at + 1]),
+                                                    Float(bytes[at + 2]),
+                                                    0)
+                                                row[x] += pixel * w
+                                            }
+                                        }
+                                    }
+                                    let outBase = y * rowBytes
+                                    for x in 0..<width {
+                                        let sum = row[x]
+                                        let o = outBase + x * 3
+                                        dst[o] = UInt8(clamping: Int((sum[0] + 0.5).rounded(.down)))
+                                        dst[o + 1] = UInt8(clamping: Int((sum[1] + 0.5).rounded(.down)))
+                                        dst[o + 2] = UInt8(clamping: Int((sum[2] + 0.5).rounded(.down)))
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -218,7 +319,7 @@ struct VisionInputs: @unchecked Sendable {
         let rows = height / Self.patch, cols = width / Self.patch
         let n = tokens * Self.pool * Self.pool
         func array(_ shape: [Int], _ fill: Float16) throws -> MLMultiArray {
-            let a = try MLMultiArray(shape: shape.map { NSNumber(value: $0) }, dataType: .float16)
+            let a = try MLMultiArray.contiguousFloat16(shape: shape)
             a.dataPointer.assumingMemoryBound(to: Float16.self).update(repeating: fill, count: a.count)
             return a
         }
@@ -278,12 +379,32 @@ struct VisionInputs: @unchecked Sendable {
 }
 
 enum ImageSource {
+    static func pixelSize(of source: CGImageSource) -> (width: Int, height: Int)? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int
+        else { return nil }
+        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+        return (5...8).contains(orientation) ? (height, width) : (width, height)
+    }
+
     static func image(at url: URL) throws -> CGImage {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { throw GemmbeddingsError.invalidAsset("could not read image \(url.lastPathComponent)") }
+        return try decode(source: source, label: url.lastPathComponent)
+    }
+
+    static func image(data: Data) throws -> CGImage {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { throw GemmbeddingsError.invalidAsset("could not read image data") }
+        return try decode(source: source, label: "image data")
+    }
+
+    private static func decode(source: CGImageSource, label: String) throws -> CGImage {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               var width = properties[kCGImagePropertyPixelWidth] as? Int,
               var height = properties[kCGImagePropertyPixelHeight] as? Int
-        else { throw GemmbeddingsError.invalidAsset("could not read image \(url.lastPathComponent)") }
+        else { throw GemmbeddingsError.invalidAsset("could not read \(label)") }
         let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
         if (5...8).contains(orientation) { swap(&width, &height) }
         let image = orientation == 1
@@ -294,7 +415,7 @@ enum ImageSource {
                 kCGImageSourceThumbnailMaxPixelSize: max(width, height),
             ] as CFDictionary)
         guard let image, image.width == width, image.height == height else {
-            throw GemmbeddingsError.invalidAsset("could not decode image \(url.lastPathComponent)")
+            throw GemmbeddingsError.invalidAsset("could not decode \(label)")
         }
         return image
     }

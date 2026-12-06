@@ -1,6 +1,9 @@
 @preconcurrency import CoreML
 import CryptoKit
 import Foundation
+import OSLog
+
+private let log = Logger(subsystem: "Gemmbeddings", category: "ModelStore")
 
 struct Manifest: Codable, Sendable, Equatable {
     struct Function: Codable, Sendable, Equatable {
@@ -153,6 +156,80 @@ public enum ModelStore {
         return needed.isSubset(of: prepared)
     }
 
+    public static func diskSize(of component: Component? = nil, in directory: URL = defaultDirectory) -> Int64 {
+        let manager = FileManager.default
+        let root: URL
+        let skipSubdirectories: Set<String>
+        if let component {
+            root = component.directory(in: directory)
+            skipSubdirectories = component == .text ? ["vision", "audio"] : []
+        } else {
+            root = directory
+            skipSubdirectories = []
+        }
+        guard manager.fileExists(atPath: root.path),
+              let enumerator = manager.enumerator(
+                  at: root, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey], options: []
+              )
+        else { return 0 }
+        var seen: Set<FileIdentity> = []
+        var total: Int64 = 0
+        for case let url as URL in enumerator {
+            if enumerator.level == 1, skipSubdirectories.contains(url.lastPathComponent) {
+                enumerator.skipDescendants()
+                continue
+            }
+            guard let attributes = try? manager.attributesOfItem(atPath: url.path),
+                  (attributes[.type] as? FileAttributeType) == .typeRegular
+            else { continue }
+            let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+            if let device = (attributes[.systemNumber] as? NSNumber)?.uint64Value,
+               let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value {
+                guard seen.insert(FileIdentity(device: device, inode: inode)).inserted else { continue }
+            }
+            total += size
+        }
+        return total
+    }
+
+    @concurrent public static func downloadSize(
+        for capabilities: [Capability],
+        from root: URL = defaultSource,
+        to directory: URL = defaultDirectory,
+        session: URLSession? = nil,
+        headers: [String: String] = [:]
+    ) async throws -> Int64 {
+        if isInstalled(capabilities, in: directory) { return 0 }
+        let pending = pendingComponents(for: capabilities, in: directory)
+        guard !pending.isEmpty else { return 0 }
+        var total: Int64 = 0
+        for component in pending {
+            guard let plan = try await makeDownloadPlan(
+                component, capabilities: capabilities, from: root, to: directory,
+                session: session, headers: headers, prepareDirectory: false
+            ) else { continue }
+            defer { try? FileManager.default.removeItem(at: plan.remoteManifest) }
+            total += plan.missing.reduce(Int64(0)) { $0 + $1.size }
+        }
+        return total
+    }
+
+    private struct FileIdentity: Hashable {
+        let device: UInt64
+        let inode: UInt64
+    }
+
+    private static func pendingComponents(for capabilities: [Capability], in directory: URL) -> [Component] {
+        let existingModels = models(for: capabilities, in: directory)
+        return components(for: capabilities).filter { component in
+            if component == .text {
+                guard let existingModels else { return true }
+                return !isInstalled(.text, packages: packages(.text, existingModels), in: directory)
+            }
+            return !isInstalled(component, packages: nil, in: directory)
+        }
+    }
+
     private static func packages(_ component: Component, _ models: Set<String>) -> [String]? {
         component == .text ? models.subtracting([Embedder.visionModel, Embedder.audioModel]).sorted().map(package(size:)) : nil
     }
@@ -281,14 +358,7 @@ public enum ModelStore {
     ) async throws {
         if isInstalled(capabilities, in: rootDirectory) { return }
         try await DirectoryGate.downloads.run(rootDirectory.standardizedFileURL) {
-            let existingModels = models(for: capabilities, in: rootDirectory)
-            let pending = components(for: capabilities).filter { component in
-                if component == .text {
-                    guard let existingModels else { return true }
-                    return !isInstalled(.text, packages: packages(.text, existingModels), in: rootDirectory)
-                }
-                return !isInstalled(component, packages: nil, in: rootDirectory)
-            }
+            let pending = pendingComponents(for: capabilities, in: rootDirectory)
             guard !pending.isEmpty else { return }
             var plans: [DownloadPlan] = []
             defer {
@@ -334,12 +404,14 @@ public enum ModelStore {
 
     @concurrent private static func makeDownloadPlan(
         _ component: Component, capabilities: [Capability]?, from root: URL, to rootDirectory: URL,
-        session: URLSession?, headers: [String: String]
+        session: URLSession?, headers: [String: String], prepareDirectory: Bool = true
     ) async throws -> DownloadPlan? {
         let base = component.directory(in: root)
         let directory = component.directory(in: rootDirectory)
         let manager = FileManager.default
-        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        if prepareDirectory {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
         let manifestURL = directory.appendingPathComponent(Manifest.fileName)
         let remote = try await fetch(base.appendingPathComponent(Manifest.fileName), headers: headers, session: session ?? .shared)
         do {
@@ -355,7 +427,9 @@ public enum ModelStore {
                 try? manager.removeItem(at: remote)
                 return nil
             }
-            if !unchanged { try? manager.removeItem(at: verifiedMarker(in: directory)) }
+            if prepareDirectory, !unchanged {
+                try? manager.removeItem(at: verifiedMarker(in: directory))
+            }
 
             let needed = manifest.shared + wanted
                 .filter { !unchanged || compiledStamp($0, in: directory) != manifest.stamp(of: $0) }
@@ -492,6 +566,7 @@ public enum ModelStore {
                 try manager.linkItem(at: weights, to: inside)
             }
             let temporary = try await MLModel.compileModel(at: source)
+            log.info("compiled \(package, privacy: .public)")
             let staged = directory.appendingPathComponent("\(UUID().uuidString).mlmodelc")
             do {
                 try manager.moveItem(at: temporary, to: staged)
