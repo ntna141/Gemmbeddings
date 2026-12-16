@@ -1,4 +1,5 @@
 @preconcurrency import CoreML
+import Darwin
 import Foundation
 import OSLog
 
@@ -296,7 +297,13 @@ public actor Embedder {
         syncIdleTimer()
         guard !released.isEmpty else { return }
         log.debug("unloaded \(keys.map(\.name).joined(separator: ", "), privacy: .public)")
-        Task.detached(priority: .utility) { withExtendedLifetime(released) {} }
+        let box = ReleaseBox(released)
+        Task.detached(priority: .utility) {
+            box.items.removeAll(keepingCapacity: false)
+            malloc_zone_pressure_relief(nil, 0)
+            try? await Task.sleep(for: .milliseconds(250))
+            malloc_zone_pressure_relief(nil, 0)
+        }
     }
 
     var loadedKeys: [ModelKey] {
@@ -804,6 +811,14 @@ private final class MemoryPressure: @unchecked Sendable {
 
     deinit {
         source.cancel()
+    }
+}
+
+private final class ReleaseBox: @unchecked Sendable {
+    var items: [any Sendable]
+
+    init(_ items: [any Sendable]) {
+        self.items = items
     }
 }
 
