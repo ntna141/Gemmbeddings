@@ -249,7 +249,7 @@ struct VisionTests {
         let image = try ImageSource.image(at: try fixtureImageURL("photo.png"))
         let start = Date()
         var received = 0
-        for try await _ in embedder.embeddings(Array(repeating: image, count: 30).map { .image($0, detail: .maximum) }) {
+        for try await _ in embedder.embeddings(Array(repeating: image, count: 30).map { .image($0, detail: .high) }) {
             received += 1
             if received == 2 { break }
         }
@@ -272,15 +272,15 @@ struct VisionTests {
         let destination = try #require(CGImageDestinationCreateWithURL(url as CFURL, "public.jpeg" as CFString, 1, nil))
         CGImageDestinationAddImage(destination, try #require(context.makeImage()), nil)
         #expect(CGImageDestinationFinalize(destination))
-        _ = try await embedder.embed(.image(url))
+        _ = try await embedder.embed(.image(url, detail: .standard))
 
         var start = Date()
-        for _ in 0..<6 { _ = try await embedder.embed(.image(url)) }
+        for _ in 0..<6 { _ = try await embedder.embed(.image(url, detail: .standard)) }
         let oneByOne = Date().timeIntervalSince(start)
         start = Date()
-        _ = try await embedder.embeddings(Array(repeating: url, count: 6).map { .image($0) }).vectors()
+        _ = try await embedder.embeddings(Array(repeating: url, count: 6).map { .image($0, detail: .standard) }).vectors()
         let batched = Date().timeIntervalSince(start)
-        print("6 × 12 MP at .auto: one at a time \(oneByOne) s, as a batch \(batched) s")
+        print("6 × 12 MP at .standard: one at a time \(oneByOne) s, as a batch \(batched) s")
         #expect(batched < oneByOne)
 
         func peak(_ count: Int) async throws -> Double {

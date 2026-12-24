@@ -67,6 +67,8 @@ import Testing
     #expect(ModelStore.models(for: [.queries, .documentsUpTo(500), .imagesUpTo(.standard)], in: manifest) == ["embed_512", "embed_64", "vision"])
     #expect(ModelStore.models(for: [.imagesUpTo(.standard)], in: manifest) == ["embed_288", "vision"])
     #expect(ModelStore.models(for: [.images], in: manifest) == ["embed_1152", "embed_144", "embed_288", "embed_576", "embed_80", "vision"])
+    #expect(Embedder.visionBudgets(for: [.imagesUpTo(.standard)], among: ImageDetail.budgets) == [70, 140, 280])
+    #expect(Embedder.visionBudgets(for: [.images], among: ImageDetail.budgets) == [70, 140, 280, 560, 1120])
 }
 
 @Test func targetSizeGuardsZeroDimensions() {

@@ -119,6 +119,17 @@ private func makeSyntheticTokenizer(
     #expect(out[0 * stride + 2] == Float16(-2 * 0.5 * root))
     #expect(out[5 * stride + 3] == Float16(5 * 0.125 * root))
 
+    let filled = UnsafeMutablePointer<Float16>.allocate(capacity: hidden * stride)
+    filled.initialize(repeating: 0, count: hidden * stride)
+    defer { filled.deallocate() }
+    table.fillChannelsFirst(1, count: 3, to: filled, offset: 1, stride: stride)
+    for c in 0..<hidden {
+        #expect(filled[c * stride + 0] == 0)
+        for pos in 1...3 {
+            #expect(filled[c * stride + pos] == out[c * stride + 2])
+        }
+    }
+
     let bad = FileManager.default.temporaryDirectory.appendingPathComponent("gemmbeddings-bad-\(UUID().uuidString).q8")
     defer { try? FileManager.default.removeItem(at: bad) }
     try Data([1, 2, 3]).write(to: bad)
@@ -270,4 +281,34 @@ private func makeSyntheticTokenizer(
         let ref = scalarResample(hRef, count: height, lines: newW, lineStride: 3, step: newW * 3, to: newH, outLineStride: 3, outStep: newW * 3)
         #expect(fast == ref, "\(newW)x\(newH)")
     }
+}
+
+@Test func format2VisionSelectsPerBudgetModelsAndLoadIfInstalledReturnsNilWhenMissing() async throws {
+    let textManifest = Manifest(
+        format: 2,
+        functions: [
+            .init(name: "embed_64", tokens: 64, slots: 4),
+            .init(name: "embed_288", tokens: 288, slots: 8),
+            .init(name: "embed_512", tokens: 512, slots: 16),
+            .init(name: "embed_1152", tokens: 1152, slots: 16),
+        ],
+        files: [], positionRows: nil, budgets: nil, frames: nil
+    )
+    let visionManifest = Manifest(
+        format: 2,
+        functions: ImageDetail.budgets.map { .init(name: "vision_\($0)", tokens: $0, slots: 1, patches: $0 * 9) },
+        files: [], positionRows: 3360, budgets: ImageDetail.budgets, frames: nil
+    )
+    #expect(
+        ModelStore.models(for: [.queries, .documentsUpTo(500), .imagesUpTo(.standard)], in: textManifest, vision: visionManifest)
+            == ["embed_64", "embed_512", "vision_70", "vision_140", "vision_280"]
+    )
+    #expect(
+        ModelStore.models(for: [.images], in: textManifest, vision: visionManifest)
+            == ["embed_288", "embed_1152", "vision_70", "vision_140", "vision_280", "vision_560", "vision_1120"]
+    )
+
+    let empty = FileManager.default.temporaryDirectory.appendingPathComponent("gemmbeddings-empty-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: empty) }
+    #expect(try await Embedder.loadIfInstalled(for: [.queries], in: empty) == nil)
 }

@@ -16,14 +16,25 @@ struct PositionTable: Sendable {
         self.rows = rows
     }
 
-    func write(x: Int, y: Int, to destination: UnsafeMutablePointer<Float16>) {
+    func writeChannelsFirst(rows gridRows: Int, cols gridCols: Int, stride: Int, to destination: UnsafeMutablePointer<Float16>) {
         data.withUnsafeBytes { raw in
-            let bf16 = raw.bindMemory(to: UInt16.self)
-            let xRow = x * Self.hiddenSize
-            let yRow = (rows + y) * Self.hiddenSize
+            let bf16 = raw.baseAddress!.assumingMemoryBound(to: UInt16.self)
+            var xVals = [Float](repeating: 0, count: gridCols)
             for c in 0..<Self.hiddenSize {
-                let value = Float(bitPattern: UInt32(bf16[xRow + c]) << 16) + Float(bitPattern: UInt32(bf16[yRow + c]) << 16)
-                destination[c] = Float16(value)
+                for x in 0..<gridCols {
+                    xVals[x] = Float(bitPattern: UInt32(bf16[x * Self.hiddenSize + c]) << 16)
+                }
+                let dst = destination + c * stride
+                xVals.withUnsafeBufferPointer { xv in
+                    let xp = xv.baseAddress!
+                    for y in 0..<gridRows {
+                        let yv = Float(bitPattern: UInt32(bf16[(rows + y) * Self.hiddenSize + c]) << 16)
+                        let rowDst = dst + y * gridCols
+                        for x in 0..<gridCols {
+                            rowDst[x] = Float16(xp[x] + yv)
+                        }
+                    }
+                }
             }
         }
     }
@@ -166,40 +177,62 @@ struct RGBImage: @unchecked Sendable {
         rowStride: Int, pixelStride: Int, to newWidth: Int
     ) -> Data {
         let kernel = ResampleKernel(from: width, to: newWidth)
-        let bytes = src.bindMemory(to: UInt8.self)
+        let bytes = src.baseAddress!.assumingMemoryBound(to: UInt8.self)
         let outRowStride = newWidth * 3
         var output = Data(count: outRowStride * height)
         let rOff = offsets.red
         let gOff = offsets.green
         let bOff = offsets.blue
+        let chunks = height * width >= 65_536 ? min(max(ProcessInfo.processInfo.activeProcessorCount, 1), height) : 1
+        let rowsPer = (height + chunks - 1) / chunks
         kernel.starts.withUnsafeBufferPointer { starts in
             kernel.offsets.withUnsafeBufferPointer { wOffsets in
                 kernel.counts.withUnsafeBufferPointer { wCounts in
                     kernel.weights.withUnsafeBufferPointer { weights in
+                        let sP = UncheckedPointer(starts.baseAddress!)
+                        let oP = UncheckedPointer(wOffsets.baseAddress!)
+                        let cP = UncheckedPointer(wCounts.baseAddress!)
+                        let wP = UncheckedPointer(weights.baseAddress!)
+                        let bP = UncheckedPointer(bytes)
                         output.withUnsafeMutableBytes { raw in
-                            let dst = raw.bindMemory(to: UInt8.self)
-                            for y in 0..<height {
-                                let base = y * rowStride
-                                let outBase = y * outRowStride
-                                for x in 0..<newWidth {
-                                    var sum = SIMD4<Float>.zero
-                                    var at = base + starts[x] * pixelStride
-                                    let start = wOffsets[x]
-                                    let end = start + wCounts[x]
-                                    for k in start..<end {
-                                        let pixel = SIMD4<Float>(
-                                            Float(bytes[at + rOff]),
-                                            Float(bytes[at + gOff]),
-                                            Float(bytes[at + bOff]),
-                                            0)
-                                        sum += pixel * weights[k]
-                                        at += pixelStride
+                            let dst = UncheckedMutablePointer(raw.baseAddress!.assumingMemoryBound(to: UInt8.self))
+                            let work: @Sendable (Int) -> Void = { chunk in
+                                let y0 = chunk * rowsPer
+                                let y1 = min(y0 + rowsPer, height)
+                                let src = bP.base
+                                let out = dst.base
+                                let starts = sP.base
+                                let offsets = oP.base
+                                let counts = cP.base
+                                let weights = wP.base
+                                for y in y0..<y1 {
+                                    let base = y * rowStride
+                                    let outBase = y * outRowStride
+                                    for x in 0..<newWidth {
+                                        var r: Float = 0
+                                        var g: Float = 0
+                                        var b: Float = 0
+                                        var at = base + starts[x] * pixelStride
+                                        let start = offsets[x]
+                                        let end = start + counts[x]
+                                        for k in start..<end {
+                                            let w = weights[k]
+                                            r += Float(src[at + rOff]) * w
+                                            g += Float(src[at + gOff]) * w
+                                            b += Float(src[at + bOff]) * w
+                                            at += pixelStride
+                                        }
+                                        let o = outBase + x * 3
+                                        out[o] = UInt8(clamping: Int((r + 0.5).rounded(.down)))
+                                        out[o + 1] = UInt8(clamping: Int((g + 0.5).rounded(.down)))
+                                        out[o + 2] = UInt8(clamping: Int((b + 0.5).rounded(.down)))
                                     }
-                                    let o = outBase + x * 3
-                                    dst[o] = UInt8(clamping: Int((sum[0] + 0.5).rounded(.down)))
-                                    dst[o + 1] = UInt8(clamping: Int((sum[1] + 0.5).rounded(.down)))
-                                    dst[o + 2] = UInt8(clamping: Int((sum[2] + 0.5).rounded(.down)))
                                 }
+                            }
+                            if chunks == 1 {
+                                work(0)
+                            } else {
+                                DispatchQueue.concurrentPerform(iterations: chunks, execute: work)
                             }
                         }
                     }
@@ -213,57 +246,65 @@ struct RGBImage: @unchecked Sendable {
         _ src: UnsafeRawBufferPointer, width: Int, height: Int, to newHeight: Int
     ) -> Data {
         let kernel = ResampleKernel(from: height, to: newHeight)
-        let bytes = src.bindMemory(to: UInt8.self)
+        let bytes = src.baseAddress!.assumingMemoryBound(to: UInt8.self)
         let rowBytes = width * 3
         var output = Data(count: rowBytes * newHeight)
-        var accum = [SIMD4<Float>](repeating: .zero, count: width)
+        let chunks = height * width >= 65_536 ? min(max(ProcessInfo.processInfo.activeProcessorCount, 1), newHeight) : 1
+        let rowsPer = (newHeight + chunks - 1) / chunks
         kernel.starts.withUnsafeBufferPointer { starts in
             kernel.offsets.withUnsafeBufferPointer { wOffsets in
                 kernel.counts.withUnsafeBufferPointer { wCounts in
                     kernel.weights.withUnsafeBufferPointer { weights in
-                        accum.withUnsafeMutableBufferPointer { row in
-                            output.withUnsafeMutableBytes { raw in
-                                let dst = raw.bindMemory(to: UInt8.self)
-                                for y in 0..<newHeight {
-                                    let startRow = starts[y]
-                                    let wStart = wOffsets[y]
-                                    let tapCount = wCounts[y]
-                                    if tapCount == 0 {
-                                        for x in 0..<width { row[x] = .zero }
-                                    } else {
-                                        let firstBase = startRow * rowBytes
-                                        let w0 = weights[wStart]
-                                        for x in 0..<width {
-                                            let at = firstBase + x * 3
-                                            row[x] = SIMD4<Float>(
-                                                Float(bytes[at]),
-                                                Float(bytes[at + 1]),
-                                                Float(bytes[at + 2]),
-                                                0) * w0
-                                        }
-                                        for tap in 1..<tapCount {
-                                            let srcBase = (startRow + tap) * rowBytes
-                                            let w = weights[wStart + tap]
-                                            for x in 0..<width {
-                                                let at = srcBase + x * 3
-                                                let pixel = SIMD4<Float>(
-                                                    Float(bytes[at]),
-                                                    Float(bytes[at + 1]),
-                                                    Float(bytes[at + 2]),
-                                                    0)
-                                                row[x] += pixel * w
+                        let sP = UncheckedPointer(starts.baseAddress!)
+                        let oP = UncheckedPointer(wOffsets.baseAddress!)
+                        let cP = UncheckedPointer(wCounts.baseAddress!)
+                        let wP = UncheckedPointer(weights.baseAddress!)
+                        let bP = UncheckedPointer(bytes)
+                        output.withUnsafeMutableBytes { raw in
+                            let dst = UncheckedMutablePointer(raw.baseAddress!.assumingMemoryBound(to: UInt8.self))
+                            let work: @Sendable (Int) -> Void = { chunk in
+                                let y0 = chunk * rowsPer
+                                let y1 = min(y0 + rowsPer, newHeight)
+                                let src = bP.base
+                                let out = dst.base
+                                let starts = sP.base
+                                let offsets = oP.base
+                                let counts = cP.base
+                                let weights = wP.base
+                                var accum = [Float](repeating: 0, count: rowBytes)
+                                accum.withUnsafeMutableBufferPointer { accBuf in
+                                    let row = accBuf.baseAddress!
+                                    for y in y0..<y1 {
+                                        let startRow = starts[y]
+                                        let wStart = offsets[y]
+                                        let tapCount = counts[y]
+                                        if tapCount == 0 {
+                                            for i in 0..<rowBytes { row[i] = 0 }
+                                        } else {
+                                            let firstBase = startRow * rowBytes
+                                            let w0 = weights[wStart]
+                                            for i in 0..<rowBytes {
+                                                row[i] = Float(src[firstBase + i]) * w0
+                                            }
+                                            for tap in 1..<tapCount {
+                                                let srcBase = (startRow + tap) * rowBytes
+                                                let w = weights[wStart + tap]
+                                                for i in 0..<rowBytes {
+                                                    row[i] += Float(src[srcBase + i]) * w
+                                                }
                                             }
                                         }
-                                    }
-                                    let outBase = y * rowBytes
-                                    for x in 0..<width {
-                                        let sum = row[x]
-                                        let o = outBase + x * 3
-                                        dst[o] = UInt8(clamping: Int((sum[0] + 0.5).rounded(.down)))
-                                        dst[o + 1] = UInt8(clamping: Int((sum[1] + 0.5).rounded(.down)))
-                                        dst[o + 2] = UInt8(clamping: Int((sum[2] + 0.5).rounded(.down)))
+                                        let outBase = y * rowBytes
+                                        for i in 0..<rowBytes {
+                                            out[outBase + i] = UInt8(clamping: Int((row[i] + 0.5).rounded(.down)))
+                                        }
                                     }
                                 }
+                            }
+                            if chunks == 1 {
+                                work(0)
+                            } else {
+                                DispatchQueue.concurrentPerform(iterations: chunks, execute: work)
                             }
                         }
                     }
@@ -273,6 +314,18 @@ struct RGBImage: @unchecked Sendable {
         return output
     }
 }
+
+private struct UncheckedPointer<T>: @unchecked Sendable {
+    let base: UnsafePointer<T>
+    init(_ base: UnsafePointer<T>) { self.base = base }
+}
+
+private struct UncheckedMutablePointer<T>: @unchecked Sendable {
+    let base: UnsafeMutablePointer<T>
+    init(_ base: UnsafeMutablePointer<T>) { self.base = base }
+}
+
+private let byteToFloat16LUT: [Float16] = (0..<256).map { Float16(Float($0) / 255) }
 
 struct VisionInputs: @unchecked Sendable {
     static let patch = 16
@@ -318,19 +371,51 @@ struct VisionInputs: @unchecked Sendable {
         let resized = image.resized(width: width, height: height)
         let rows = height / Self.patch, cols = width / Self.patch
         let n = tokens * Self.pool * Self.pool
-        func array(_ shape: [Int], _ fill: Float16) throws -> MLMultiArray {
+        func zeroArray(_ shape: [Int]) throws -> MLMultiArray {
             let a = try MLMultiArray.contiguousFloat16(shape: shape)
-            a.dataPointer.assumingMemoryBound(to: Float16.self).update(repeating: fill, count: a.count)
+            memset(a.dataPointer, 0, a.count * 2)
             return a
         }
-        patches = try array([1, n, 768], 0)
-        positions = try array([1, n, 768], 0)
-        mask = try array([1, 1, 1, n], -10000)
-        cos = try array([1, 1, n, Self.headDim], 0)
-        sin = try array([1, 1, n, Self.headDim], 0)
-        poolMatrix = try array([1, tokens, n], 0)
+        func rawArray(_ shape: [Int]) throws -> MLMultiArray {
+            try MLMultiArray.contiguousFloat16(shape: shape)
+        }
         self.tokens = (rows / Self.pool) * (cols / Self.pool)
         budget = tokens
+
+        let quarter = Self.headDim / 4
+        let inverse = (0..<quarter).map { 1 / pow(Self.theta, Double(2 * $0) / Double(Self.headDim / 2)) }
+        var cosX = [Float16](repeating: 0, count: quarter * cols)
+        var sinX = [Float16](repeating: 0, count: quarter * cols)
+        var negSinX = [Float16](repeating: 0, count: quarter * cols)
+        var cosY = [Float16](repeating: 0, count: quarter * rows)
+        var sinY = [Float16](repeating: 0, count: quarter * rows)
+        var negSinY = [Float16](repeating: 0, count: quarter * rows)
+        for j in 0..<quarter {
+            let inv = inverse[j]
+            for x in 0..<cols {
+                let a = Double(x) * inv
+                let s = Float16(Foundation.sin(a))
+                cosX[j * cols + x] = Float16(Foundation.cos(a))
+                sinX[j * cols + x] = s
+                negSinX[j * cols + x] = -s
+            }
+            for y in 0..<rows {
+                let a = Double(y) * inv
+                let s = Float16(Foundation.sin(a))
+                cosY[j * rows + y] = Float16(Foundation.cos(a))
+                sinY[j * rows + y] = s
+                negSinY[j * rows + y] = -s
+            }
+        }
+        let validPatches = rows * cols
+        let ninth = Float16(1.0 / Double(Self.pool * Self.pool))
+
+        patches = try zeroArray([1, 768, 1, n])
+        positions = try zeroArray([1, 768, 1, n])
+        mask = try rawArray([1, 1, n, 1])
+        cos = try zeroArray([1, 1, Self.headDim, n])
+        sin = try zeroArray([1, 1, Self.headDim, n])
+        poolMatrix = try zeroArray([1, 1, tokens, n])
 
         let patchPointer = patches.dataPointer.assumingMemoryBound(to: Float16.self)
         let positionPointer = positions.dataPointer.assumingMemoryBound(to: Float16.self)
@@ -338,43 +423,77 @@ struct VisionInputs: @unchecked Sendable {
         let cosPointer = cos.dataPointer.assumingMemoryBound(to: Float16.self)
         let sinPointer = sin.dataPointer.assumingMemoryBound(to: Float16.self)
         let poolPointer = poolMatrix.dataPointer.assumingMemoryBound(to: Float16.self)
-        let quarter = Self.headDim / 4
-        let inverse = (0..<quarter).map { 1 / pow(Self.theta, Double(2 * $0) / Double(Self.headDim / 2)) }
-        let ninth = Float16(1.0 / Double(Self.pool * Self.pool))
-        resized.data.withUnsafeBytes { raw in
-            let pixels = raw.bindMemory(to: UInt8.self)
-            for y in 0..<rows {
-                for x in 0..<cols {
-                    let p = y * cols + x
-                    let patchRow = patchPointer + p * 768
-                    for py in 0..<Self.patch {
-                        let rowStart = ((y * Self.patch + py) * width + x * Self.patch) * 3
-                        let target = patchRow + py * Self.patch * 3
-                        for i in 0..<(Self.patch * 3) {
-                            target[i] = Float16(Float(pixels[rowStart + i]) / 255)
+
+        maskPointer.update(repeating: 0, count: validPatches)
+        if validPatches < n {
+            (maskPointer + validPatches).update(repeating: -10_000, count: n - validPatches)
+        }
+        for j in 0..<quarter {
+            let c0 = cosPointer + j * n
+            let c1 = cosPointer + (j + quarter) * n
+            let c2 = cosPointer + (j + 2 * quarter) * n
+            let c3 = cosPointer + (j + 3 * quarter) * n
+            let s0 = sinPointer + j * n
+            let s1 = sinPointer + (j + quarter) * n
+            let s2 = sinPointer + (j + 2 * quarter) * n
+            let s3 = sinPointer + (j + 3 * quarter) * n
+            cosX.withUnsafeBufferPointer { cx in
+                sinX.withUnsafeBufferPointer { sx in
+                    negSinX.withUnsafeBufferPointer { nsx in
+                        let xOff = j * cols
+                        for y in 0..<rows {
+                            let base = y * cols
+                            (c0 + base).update(from: cx.baseAddress! + xOff, count: cols)
+                            (c1 + base).update(from: cx.baseAddress! + xOff, count: cols)
+                            (s0 + base).update(from: nsx.baseAddress! + xOff, count: cols)
+                            (s1 + base).update(from: sx.baseAddress! + xOff, count: cols)
+                            let cy = cosY[j * rows + y]
+                            let sy = sinY[j * rows + y]
+                            let nsy = negSinY[j * rows + y]
+                            (c2 + base).update(repeating: cy, count: cols)
+                            (c3 + base).update(repeating: cy, count: cols)
+                            (s2 + base).update(repeating: nsy, count: cols)
+                            (s3 + base).update(repeating: sy, count: cols)
                         }
                     }
-                    table.write(x: x, y: y, to: positionPointer + p * 768)
-                    maskPointer[p] = 0
-                    let cosRow = cosPointer + p * Self.headDim, sinRow = sinPointer + p * Self.headDim
-                    for j in 0..<quarter {
-                        let ax = Double(x) * inverse[j], ay = Double(y) * inverse[j]
-                        let cx = Float16(Foundation.cos(ax)), sx = Float16(Foundation.sin(ax))
-                        let cy = Float16(Foundation.cos(ay)), sy = Float16(Foundation.sin(ay))
-                        cosRow[j] = cx
-                        cosRow[j + quarter] = cx
-                        cosRow[j + 2 * quarter] = cy
-                        cosRow[j + 3 * quarter] = cy
-                        sinRow[j] = -sx
-                        sinRow[j + quarter] = sx
-                        sinRow[j + 2 * quarter] = -sy
-                        sinRow[j + 3 * quarter] = sy
-                    }
-                    let token = x / Self.pool + (cols / Self.pool) * (y / Self.pool)
-                    poolPointer[token * n + p] = ninth
                 }
             }
         }
+        let tCols = cols / Self.pool
+        for y in 0..<rows {
+            let ty = (y / Self.pool) * tCols
+            let pBase = y * cols
+            for x in 0..<cols {
+                let token = ty + x / Self.pool
+                poolPointer[token * n + pBase + x] = ninth
+            }
+        }
+        resized.data.withUnsafeBytes { raw in
+            let pixels = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            byteToFloat16LUT.withUnsafeBufferPointer { lutBuf in
+                let lut = lutBuf.baseAddress!
+                for py in 0..<Self.patch {
+                    for px in 0..<Self.patch {
+                        let cBase = (py * Self.patch + px) * 3
+                        let dstR = patchPointer + cBase * n
+                        let dstG = patchPointer + (cBase + 1) * n
+                        let dstB = patchPointer + (cBase + 2) * n
+                        for y in 0..<rows {
+                            let pRow = y * cols
+                            var imgOff = ((y * Self.patch + py) * width + px) * 3
+                            for x in 0..<cols {
+                                let p = pRow + x
+                                dstR[p] = lut[Int(pixels[imgOff])]
+                                dstG[p] = lut[Int(pixels[imgOff + 1])]
+                                dstB[p] = lut[Int(pixels[imgOff + 2])]
+                                imgOff += Self.patch * 3
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        table.writeChannelsFirst(rows: rows, cols: cols, stride: n, to: positionPointer)
     }
 }
 
