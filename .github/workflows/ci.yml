@@ -14,12 +14,16 @@ permissions:
 
 jobs:
   test:
-    runs-on: xcode-27
+    runs-on: namespace-profile-river
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode_27.2.app
+        run: |
+          if [ -d /Applications/Xcode_27.2.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app
+          fi
+          xcodebuild -version
       - name: Build
         run: swift build
       - name: Test
