@@ -100,8 +100,9 @@ public enum ModelStore {
     private static let weightsWhenCompiled = "weights/weight.bin"
 
     public static let defaultSource = URL(
-        string: "https://huggingface.co/nl1cs/gemmbeddings-text/resolve/main"
+        string: "https://huggingface.co/nl1cs/gemmbeddings-text/resolve/a1df6eb1c7a7b17e2990a7539db5a76f2585bb39"
     )!
+    private static let unfusedVisionWeights = "8d539e49b2b3fa335614160663e02b4bb976a90c411fcc0b4d0f27a2b5fceb9a"
 
     public static var defaultDirectory: URL {
         URL.applicationSupportDirectory.appending(path: "Gemmbeddings", directoryHint: .isDirectory)
@@ -134,9 +135,14 @@ public enum ModelStore {
         }
     }
 
-    static func isInstalled(_ component: Component, packages wanted: [String]?, in root: URL) -> Bool {
+    static func isInstalled(
+        _ component: Component, packages wanted: [String]?, in root: URL, updatingFrom source: URL? = nil
+    ) -> Bool {
         let directory = component.directory(in: root)
         guard let manifest = try? Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName)) else {
+            return false
+        }
+        if component == .vision, source == defaultSource, manifest.files.contains(where: { $0.sha256 == unfusedVisionWeights }) {
             return false
         }
         let manager = FileManager.default
@@ -149,8 +155,14 @@ public enum ModelStore {
     }
 
     public static func isReady(_ capabilities: [Capability], in directory: URL) -> Bool {
+        isReady(capabilities, in: directory, from: defaultSource)
+    }
+
+    public static func isReady(_ capabilities: [Capability], in directory: URL, from source: URL) -> Bool {
         guard let needed = models(for: capabilities, in: directory),
-              components(for: capabilities).allSatisfy({ isInstalled($0, packages: packages($0, needed), in: directory) }),
+              components(for: capabilities).allSatisfy({
+                  isInstalled($0, packages: packages($0, needed), in: directory, updatingFrom: source)
+              }),
               let prepared = prepared(in: directory)
         else { return false }
         return needed.isSubset(of: prepared)
@@ -199,8 +211,7 @@ public enum ModelStore {
         session: URLSession? = nil,
         headers: [String: String] = [:]
     ) async throws -> Int64 {
-        if isInstalled(capabilities, in: directory) { return 0 }
-        let pending = pendingComponents(for: capabilities, in: directory)
+        let pending = pendingComponents(for: capabilities, in: directory, from: root)
         guard !pending.isEmpty else { return 0 }
         var total: Int64 = 0
         for component in pending {
@@ -219,14 +230,14 @@ public enum ModelStore {
         let inode: UInt64
     }
 
-    private static func pendingComponents(for capabilities: [Capability], in directory: URL) -> [Component] {
+    private static func pendingComponents(for capabilities: [Capability], in directory: URL, from source: URL) -> [Component] {
         let existingModels = models(for: capabilities, in: directory)
         return components(for: capabilities).filter { component in
             if component == .text {
                 guard let existingModels else { return true }
                 return !isInstalled(.text, packages: packages(.text, existingModels), in: directory)
             }
-            return !isInstalled(component, packages: nil, in: directory)
+            return !isInstalled(component, packages: nil, in: directory, updatingFrom: source)
         }
     }
 
@@ -243,9 +254,16 @@ public enum ModelStore {
         headers: [String: String] = [:],
         progress: (@Sendable (SetupStep) -> Void)? = nil
     ) async throws {
-        if isReady(capabilities, in: directory) { return }
-        try await download(capabilities, from: root, to: directory, session: session, headers: headers) { completed, total in
-            progress?(.downloading(completedBytes: completed, totalBytes: total))
+        if isReady(capabilities, in: directory, from: root) { return }
+        do {
+            try await download(capabilities, from: root, to: directory, session: session, headers: headers) { completed, total in
+                progress?(.downloading(completedBytes: completed, totalBytes: total))
+            }
+        } catch {
+            try Task.checkCancellation()
+            guard !(error is CancellationError), (error as? URLError)?.code != .cancelled,
+                  root == defaultSource, isInstalled(capabilities, in: directory) else { throw error }
+            log.warning("keeping the installed vision model after update failure: \(error.localizedDescription)")
         }
         let targets = Self.models(for: capabilities, in: directory) ?? []
         var warmed = prepared(in: directory) ?? []
@@ -356,9 +374,8 @@ public enum ModelStore {
         headers: [String: String] = [:],
         progress: (@Sendable (_ completedBytes: Int64, _ totalBytes: Int64) -> Void)? = nil
     ) async throws {
-        if isInstalled(capabilities, in: rootDirectory) { return }
         try await DirectoryGate.downloads.run(rootDirectory.standardizedFileURL) {
-            let pending = pendingComponents(for: capabilities, in: rootDirectory)
+            let pending = pendingComponents(for: capabilities, in: rootDirectory, from: root)
             guard !pending.isEmpty else { return }
             var plans: [DownloadPlan] = []
             defer {
@@ -395,7 +412,7 @@ public enum ModelStore {
         let component: Component
         let base: URL
         let directory: URL
-        let manifestURL: URL
+        let replacingVision: Bool
         let remoteManifest: URL
         let existing: [Manifest.File]
         let missing: [Manifest.File]
@@ -427,7 +444,8 @@ public enum ModelStore {
                 try? manager.removeItem(at: remote)
                 return nil
             }
-            if prepareDirectory, !unchanged {
+            let replacingVision = component == .vision && !unchanged && isInstalled(.vision, in: rootDirectory)
+            if prepareDirectory, !unchanged, !replacingVision {
                 try? manager.removeItem(at: verifiedMarker(in: directory))
             }
 
@@ -446,7 +464,7 @@ public enum ModelStore {
                 }
             }
             return DownloadPlan(
-                component: component, base: base, directory: directory, manifestURL: manifestURL,
+                component: component, base: base, directory: directory, replacingVision: replacingVision,
                 remoteManifest: remote, existing: existing, missing: missing, totalBytes: total)
         } catch {
             try? manager.removeItem(at: remote)
@@ -457,6 +475,21 @@ public enum ModelStore {
     @concurrent private static func executeDownload(
         _ plan: DownloadPlan, keyPrefix: String, session: URLSession?, headers: [String: String], tracker: FileProgress
     ) async throws {
+        let manager = FileManager.default
+        let directory = plan.replacingVision
+            ? plan.directory.deletingLastPathComponent().appendingPathComponent(".gemmbeddings-vision-update")
+            : plan.directory
+        defer {
+            if plan.replacingVision { try? manager.removeItem(at: directory) }
+        }
+        if plan.replacingVision {
+            if manager.fileExists(atPath: directory.path) { try manager.removeItem(at: directory) }
+            for file in plan.existing {
+                let target = directory.appendingPathComponent(file.path)
+                try manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try manager.copyItem(at: plan.directory.appendingPathComponent(file.path), to: target)
+            }
+        }
         try await withThrowingTaskGroup(of: Void.self) { group in
             for file in plan.missing {
                 group.addTask {
@@ -475,7 +508,7 @@ public enum ModelStore {
                     guard actual == file.sha256 else {
                         throw GemmbeddingsError.downloadFailed("\(file.path): checksum \(actual), expected \(file.sha256)")
                     }
-                    let destination = plan.directory.appendingPathComponent(file.path)
+                    let destination = directory.appendingPathComponent(file.path)
                     let manager = FileManager.default
                     try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
                     if manager.fileExists(atPath: destination.path) { try manager.removeItem(at: destination) }
@@ -485,11 +518,14 @@ public enum ModelStore {
             }
             try await group.waitForAll()
         }
-        let manager = FileManager.default
-        if manager.fileExists(atPath: plan.manifestURL.path) { try manager.removeItem(at: plan.manifestURL) }
-        try manager.copyItem(at: plan.remoteManifest, to: plan.manifestURL)
-        try await compileIfNeeded(plan.component, directory: plan.directory)
-        finish(plan.component, directory: plan.directory)
+        let manifestURL = directory.appendingPathComponent(Manifest.fileName)
+        if manager.fileExists(atPath: manifestURL.path) { try manager.removeItem(at: manifestURL) }
+        try manager.copyItem(at: plan.remoteManifest, to: manifestURL)
+        try await compileIfNeeded(plan.component, directory: directory)
+        finish(plan.component, directory: directory)
+        if plan.replacingVision {
+            _ = try manager.replaceItemAt(plan.directory, withItemAt: directory)
+        }
     }
 
     public static func handleBackgroundEvents(

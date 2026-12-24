@@ -5,6 +5,35 @@ import Testing
 
 let modelDirectory = ProcessInfo.processInfo.environment["GEMMBEDDINGS_MODEL_DIR"].map { URL(fileURLWithPath: $0) }
 
+@Test func onlyDefaultImageSetupUpgradesUnfusedWeights() throws {
+    let manager = FileManager.default
+    let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? manager.removeItem(at: root) }
+    func install(_ folder: URL, _ package: String, _ digest: String) throws {
+        let compiled = folder.appendingPathComponent(package + ".mlmodelc")
+        try manager.createDirectory(at: compiled, withIntermediateDirectories: true)
+        let manifest = """
+        {"format":1,"functions":[{"name":"embed_512","tokens":512,"slots":1}],
+         "files":[{"path":"\(package).mlpackage/Data/com.apple.CoreML/weights/weight.bin","size":1,"sha256":"\(digest)"}]}
+        """
+        try Data(manifest.utf8).write(to: folder.appendingPathComponent("manifest.json"))
+        try Data(digest.utf8).write(to: compiled.appendingPathComponent("gemmbeddings-manifest"))
+        try Data().write(to: folder.appendingPathComponent(".gemmbeddings-verified"))
+    }
+    let vision = root.appendingPathComponent("vision")
+    try install(root, "GemmbeddingsText.embed_512", "text")
+    try install(vision, "GemmbeddingsVision", "8d539e49b2b3fa335614160663e02b4bb976a90c411fcc0b4d0f27a2b5fceb9a")
+    let record = ProcessInfo.processInfo.operatingSystemVersionString + "\nembed_512\nvision"
+    try Data(record.utf8).write(to: root.appendingPathComponent(".gemmbeddings-prepared"))
+    let uses: [Capability] = [.imagesUpTo(.standard)]
+    #expect(ModelStore.isInstalled(uses, in: root))
+    #expect(ModelStore.isReady([.queries], in: root))
+    #expect(!ModelStore.isReady(uses, in: root))
+    #expect(ModelStore.isReady(uses, in: root, from: URL(fileURLWithPath: "/custom")))
+    try install(vision, "GemmbeddingsVision", "36369fd40ead4f5bf1c24f0e10ebdc91c6c6e58e9886f0f42196c0c7e9dd6be5")
+    #expect(ModelStore.isReady(uses, in: root))
+}
+
 struct Fixture: Decodable {
     let kind: String
     let title: String?

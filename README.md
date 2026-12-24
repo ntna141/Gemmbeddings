@@ -132,7 +132,8 @@ let inMemory = await embedder.loadedResources
 
 ### Model Storage & Background Downloads
 
-- `ModelStore.isInstalled(_ capabilities:in:)` checks whether files are downloaded, verified, and compiled on disk; `ModelStore.isReady(_ capabilities:in:)` also checks that ANE warmup is current for this OS version.
+- `ModelStore.isInstalled(_ capabilities:in:)` checks for a verified local model. `ModelStore.isReady(_:in:)` also checks for a pending vision upgrade and the current OS warmup. Pass `from:` when checking a custom source.
+- The default vision model combines attention and feed-forward weights during conversion. The first image setup with the original model downloads about 304 MB once. The existing model remains available while the replacement downloads and compiles. Text and audio models stay in place.
 - `ModelStore.download(_ capabilities:...)` downloads and compiles without running ANE warmup; `ModelStore.install(_:from:)` verifies and compiles a pre-bundled local folder offline.
 - `ModelStore.diskSize(of:in:)` reports actual bytes on disk (deduplicating hard-linked weights across compiled buckets).
 - `ModelStore.remove(_:from:)` deletes a component from disk.

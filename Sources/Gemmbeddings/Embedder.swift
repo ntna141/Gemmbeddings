@@ -151,11 +151,9 @@ public actor Embedder {
         headers: [String: String] = [:],
         progress: (@Sendable (ModelStore.SetupStep) -> Void)? = nil
     ) async throws -> Embedder {
-        if !ModelStore.isReady(capabilities, in: directory) {
-            try await ModelStore.prepare(
-                capabilities, from: remote, to: directory, configuration: configuration,
-                session: session, headers: headers, progress: progress)
-        }
+        try await ModelStore.prepare(
+            capabilities, from: remote, to: directory, configuration: configuration,
+            session: session, headers: headers, progress: progress)
         let embedder = try await load(from: directory, configuration: configuration)
         if preload {
             try await embedder.load(capabilities)
