@@ -212,14 +212,12 @@ extension Embedder {
     @concurrent private func runActive(_ items: [Item], emit: @escaping @Sendable (Embedding) -> Void) async throws {
         let needsVision = items.contains { $0.media.contains { if case .image = $0 { true } else { false } } }
         let needsAudio = items.contains { $0.media.contains { if case .audio = $0 { true } else { false } } }
-        let visionLoaded = needsVision ? try await visionResource() : nil
-        let visionModel = visionLoaded?.0
-        let assets = visionLoaded?.1
+        let assets = needsVision ? try await visionAssets() : nil
         let audioLoaded = needsAudio ? try await audioResource() : nil
         let audioModel = audioLoaded?.0
         let audio = audioLoaded?.1
         let available = installedFunctions
-        let maxImageBudget = maxImageBudget(for: available)
+        let maxImageBudget = maxImageBudget(for: available, visionBudgets: assets?.budgets)
         let cap = maxPreparationMemory
         let parallel = max(1, ProcessInfo.processInfo.activeProcessorCount - 1)
 
@@ -246,6 +244,7 @@ extension Embedder {
             var preparedVision: [(item: Int, media: Int, inputs: VisionInputs, cost: Cost)] = []
             var preparedAudio: [(item: Int, media: Int, inputs: AudioInputs, cost: Cost)] = []
             var visionRunning = false, audioRunning = false
+            var lastVisionBudget: Int?
             var textJobs: [(function: Manifest.Function, members: [(item: Int, sequence: Sequence)])] = []
             var textRunning = 0
             var finished = rejected
@@ -288,15 +287,20 @@ extension Embedder {
                 }
 
                 while !visionRunning, !preparedVision.isEmpty {
-                    let job = preparedVision.removeFirst()
+                    let pick = lastVisionBudget.flatMap { budget in
+                        preparedVision.firstIndex { $0.inputs.budget == budget }
+                    } ?? 0
+                    let job = preparedVision.remove(at: pick)
                     if progress[job.item].failed {
                         inputsBytes -= job.cost.inputs
                         continue
                     }
+                    lastVisionBudget = job.inputs.budget
                     visionRunning = true
                     group.addTask {
                         try Task.checkCancellation()
-                        let soft = try await Self.vision(visionModel!.model, job.inputs)
+                        let model = try await self.visionModel(for: job.inputs.budget)
+                        let soft = try await Self.vision(model.model, job.inputs)
                         return .encoded(item: job.item, media: job.media, soft, job.cost, audio: false)
                     }
                 }
@@ -441,7 +445,9 @@ extension Embedder {
                 guard let (width, height) = source.pixelSize(), width > 0, height > 0 else {
                     throw GemmbeddingsError.invalidAsset("could not read image size")
                 }
-                let maxImageBudget = maxImageBudget(for: installedFunctions)
+                let visionBudgets = ModelStore.installedVisionBudgets(in: directory)
+                let maxImageBudget = maxImageBudget(
+                    for: installedFunctions, visionBudgets: visionBudgets.isEmpty ? nil : visionBudgets)
                 let target = VisionInputs.targetSize(
                     height: height, width: width,
                     tokens: item.detail.tokens(width: width, height: height, maxBudget: maxImageBudget))
@@ -469,8 +475,10 @@ extension Embedder {
         return false
     }
 
-    nonisolated func maxImageBudget(for available: Set<String>) -> Int? {
-        (try? largestAvailable(available)).map { $0 - Self.mediaTokenOverhead }
+    nonisolated func maxImageBudget(for available: Set<String>, visionBudgets: [Int]? = nil) -> Int? {
+        let textCap = (try? largestAvailable(available)).map { $0 - Self.mediaTokenOverhead }
+        let visionCap = visionBudgets?.max()
+        return [textCap, visionCap].compactMap { $0 }.min()
     }
 
     nonisolated func largestAvailable(_ available: Set<String>) throws -> Int {
@@ -512,7 +520,9 @@ extension Embedder {
         let image = try source.decode()
         let tokens = detail.tokens(width: image.width, height: image.height, maxBudget: maxBudget)
         guard assets.budgets.contains(tokens) else {
-            throw GemmbeddingsError.invalidAsset("vision model has no \(tokens)-token budget")
+            throw ImageDetail.budgets.contains(tokens)
+                ? GemmbeddingsError.notInstalled("vision_\(tokens)")
+                : GemmbeddingsError.invalidAsset("vision model has no \(tokens)-token budget")
         }
         return try VisionInputs(image: try RGBImage(image), tokens: tokens, table: assets.positions)
     }
@@ -535,8 +545,8 @@ extension Embedder {
     static func vision(_ model: MLModel, _ inputs: VisionInputs) async throws -> SoftTokens {
         let output = try await model.prediction(from: inputs.provider)
         guard let array = output.featureValue(for: "soft_tokens")?.multiArrayValue,
-              array.shape.count == 3, array.shape[1].intValue == inputs.budget
+              array.shape.count == 4, array.shape[3].intValue == inputs.budget
         else { throw GemmbeddingsError.predictionFailed("vision model returned no soft tokens") }
-        return SoftTokens(array: array, count: inputs.tokens, channelAxis: 2, tokenAxis: 1)
+        return SoftTokens(array: array, count: inputs.tokens, channelAxis: 1, tokenAxis: 3)
     }
 }

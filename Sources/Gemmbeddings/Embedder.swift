@@ -39,16 +39,18 @@ public actor Embedder {
         public var audioComputeUnits: MLComputeUnits
         public var maxPreparationMemory: Int
         public var maxLoadedTextModels: Int?
+        public var maxLoadedVisionModels: Int?
         public var idleUnload: Duration?
         public var unloadOnMemoryPressure: Bool
 
         public init(
             dimensions: Dimensions = .d512,
             textComputeUnits: MLComputeUnits = .cpuAndNeuralEngine,
-            visionComputeUnits: MLComputeUnits = .cpuAndGPU,
+            visionComputeUnits: MLComputeUnits = .cpuAndNeuralEngine,
             audioComputeUnits: MLComputeUnits = .cpuAndNeuralEngine,
             maxPreparationMemory: Int = 512 << 20,
             maxLoadedTextModels: Int? = nil,
+            maxLoadedVisionModels: Int? = nil,
             idleUnload: Duration? = nil,
             unloadOnMemoryPressure: Bool = true
         ) {
@@ -58,6 +60,7 @@ public actor Embedder {
             self.audioComputeUnits = audioComputeUnits
             self.maxPreparationMemory = maxPreparationMemory
             self.maxLoadedTextModels = maxLoadedTextModels
+            self.maxLoadedVisionModels = maxLoadedVisionModels
             self.idleUnload = idleUnload
             self.unloadOnMemoryPressure = unloadOnMemoryPressure
         }
@@ -100,7 +103,9 @@ public actor Embedder {
     private var textModels: [String: Task<LoadedModel, any Error>] = [:]
     private var textOrder: [String] = []
     private var inputPool: [String: [Inputs]] = [:]
-    private var visionTask: Task<(LoadedModel, VisionAssets), any Error>?
+    private var visionAssetsTask: Task<VisionAssets, any Error>?
+    private var visionModels: [Int: Task<LoadedModel, any Error>] = [:]
+    private var visionOrder: [Int] = []
     private var audioTask: Task<(LoadedModel, AudioAssets), any Error>?
     private var rope: RopeTables?
     private var activeCalls = 0
@@ -161,6 +166,23 @@ public actor Embedder {
         return embedder
     }
 
+    @concurrent public static func loadIfInstalled(
+        for capabilities: [Capability],
+        in directory: URL = ModelStore.defaultDirectory,
+        configuration: Configuration = .init()
+    ) async throws -> Embedder? {
+        guard ModelStore.isInstalled(capabilities, in: directory) else { return nil }
+        return try await load(from: directory, configuration: configuration)
+    }
+
+    public nonisolated func isInstalled(_ capability: Capability) -> Bool {
+        isInstalled([capability])
+    }
+
+    public nonisolated func isInstalled(_ capabilities: [Capability]) -> Bool {
+        ModelStore.isInstalled(capabilities, in: directory)
+    }
+
     @concurrent public static func pageCount(ofPDFAt url: URL) async throws -> Int {
         try ImageSource.pageCount(at: url)
     }
@@ -200,7 +222,7 @@ public actor Embedder {
                 FileManager.default.fileExists(atPath: ModelStore.compiledURL(size: $0.name, in: directory).path)
             }.map { Resource.text(tokens: $0.tokens) }
         )
-        if ModelStore.isInstalled(.vision, in: directory) { resources.insert(.vision) }
+        if ModelStore.hasInstalledVision(in: directory) { resources.insert(.vision) }
         if ModelStore.isInstalled(.audio, in: directory) { resources.insert(.audio) }
         return resources
     }
@@ -280,7 +302,7 @@ public actor Embedder {
                 group.addTask {
                     switch key {
                     case .text(let name): _ = try await self.textModel(name)
-                    case .vision: _ = try await self.visionResource()
+                    case .vision: try await self.loadVision(for: [.images])
                     case .audio: _ = try await self.audioResource()
                     }
                 }
@@ -295,18 +317,12 @@ public actor Embedder {
         syncIdleTimer()
         guard !released.isEmpty else { return }
         log.debug("unloaded \(keys.map(\.name).joined(separator: ", "), privacy: .public)")
-        let box = ReleaseBox(released)
-        Task.detached(priority: .utility) {
-            box.items.removeAll(keepingCapacity: false)
-            malloc_zone_pressure_relief(nil, 0)
-            try? await Task.sleep(for: .milliseconds(250))
-            malloc_zone_pressure_relief(nil, 0)
-        }
+        releaseInBackground(released)
     }
 
     var loadedKeys: [ModelKey] {
         var keys = textModels.keys.map(ModelKey.text)
-        if visionTask != nil { keys.append(.vision) }
+        if !visionModels.isEmpty { keys.append(.vision) }
         if audioTask != nil { keys.append(.audio) }
         return keys
     }
@@ -342,8 +358,13 @@ public actor Embedder {
             guard task != nil || pooled != nil else { return nil }
             return (task, pooled)
         case .vision:
-            defer { visionTask = nil }
-            return visionTask
+            let models = visionModels
+            let assets = visionAssetsTask
+            visionModels = [:]
+            visionOrder = []
+            visionAssetsTask = nil
+            guard !models.isEmpty || assets != nil else { return nil }
+            return (models, assets)
         case .audio:
             defer { audioTask = nil }
             return audioTask
@@ -421,14 +442,79 @@ public actor Embedder {
         return (loaded.model, ropeTables())
     }
 
-    func visionResource() async throws -> (LoadedModel, VisionAssets) {
+    func visionAssets() async throws -> VisionAssets {
         let directory = self.directory
-        let computeUnits = self.visionComputeUnits
         return try await cached(
-            get: { visionTask },
-            set: { visionTask = $0 },
-            load: { try await Self.loadVision(directory: directory, computeUnits: computeUnits) }
+            get: { visionAssetsTask },
+            set: { visionAssetsTask = $0 },
+            load: { try await Self.loadVisionAssets(in: directory) }
         )
+    }
+
+    private func touchVisionModel(_ key: Int) {
+        visionOrder.removeAll { $0 == key }
+        visionOrder.append(key)
+        guard let limit = configuration.maxLoadedVisionModels else { return }
+        let cap = max(limit, 1)
+        var evicted: [any Sendable] = []
+        while visionModels.count > cap, let oldest = visionOrder.first(where: { $0 != key }) {
+            visionOrder.removeAll { $0 == oldest }
+            if let task = visionModels.removeValue(forKey: oldest) {
+                evicted.append(task)
+            }
+        }
+        guard !evicted.isEmpty else { return }
+        releaseInBackground(evicted)
+    }
+
+    private func releaseInBackground(_ released: [any Sendable]) {
+        let box = ReleaseBox(released)
+        Task.detached(priority: .utility) {
+            box.items.removeAll(keepingCapacity: false)
+            malloc_zone_pressure_relief(nil, 0)
+            try? await Task.sleep(for: .milliseconds(250))
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
+    func visionModel(for budget: Int) async throws -> LoadedModel {
+        let assets = try await visionAssets()
+        guard let url = assets.budgetURLs[budget] else {
+            throw ImageDetail.budgets.contains(budget)
+                ? GemmbeddingsError.notInstalled("vision_\(budget)")
+                : GemmbeddingsError.invalidAsset("vision model has no \(budget)-token budget")
+        }
+        let units = visionComputeUnits
+        let loaded = try await cached(
+            get: { visionModels[budget] },
+            set: {
+                visionModels[budget] = $0
+                if $0 == nil { visionOrder.removeAll { $0 == budget } }
+            },
+            load: { try await Self.loadModel(at: url, computeUnits: units) }
+        )
+        touchVisionModel(budget)
+        return loaded
+    }
+
+    @concurrent func loadVision(budget: Int) async throws {
+        _ = try await visionModel(for: budget)
+    }
+
+    func unloadVision(budget: Int) {
+        visionOrder.removeAll { $0 == budget }
+        guard let task = visionModels.removeValue(forKey: budget) else { return }
+        if visionModels.isEmpty { visionAssetsTask = nil }
+        syncIdleTimer()
+        releaseInBackground([task])
+    }
+
+    @concurrent func loadVision(for capabilities: [Capability]) async throws {
+        let assets = try await visionAssets()
+        let budgets = Self.visionBudgets(for: capabilities, among: assets.budgets)
+        for budget in budgets {
+            _ = try await visionModel(for: budget)
+        }
     }
 
     func audioResource() async throws -> (LoadedModel, AudioAssets) {
@@ -469,7 +555,7 @@ public actor Embedder {
     }
 
     private var hasLoadedResources: Bool {
-        !textModels.isEmpty || visionTask != nil || audioTask != nil
+        !textModels.isEmpty || !visionModels.isEmpty || visionAssetsTask != nil || audioTask != nil
     }
 
     private func ropeTables() -> RopeTables {
@@ -542,13 +628,6 @@ public actor Embedder {
         return try await loadModel(at: compiled, computeUnits: computeUnits)
     }
 
-    @concurrent private static func loadVision(
-        directory: URL, computeUnits: MLComputeUnits
-    ) async throws -> (LoadedModel, VisionAssets) {
-        let assets = try await loadVisionAssets(in: directory)
-        return (try await loadModel(at: assets.modelURL, computeUnits: computeUnits), assets)
-    }
-
     @concurrent private static func loadAudio(
         directory: URL, computeUnits: MLComputeUnits
     ) async throws -> (LoadedModel, AudioAssets) {
@@ -584,8 +663,8 @@ public actor Embedder {
                 offset += count
             }
             for position in offset..<S { inputs.bias[position * S + position] = 0 }
-            table.writeChannelsFirst(
-                [Int32](repeating: tokenizer.padId, count: S - offset), to: inputs.embeds, offset: offset, stride: S)
+            table.fillChannelsFirst(
+                tokenizer.padId, count: S - offset, to: inputs.embeds, offset: offset, stride: S)
             rope.write(segments, into: inputs)
             let output = try await loaded.model.prediction(from: inputs.provider)
             guard let embedding = output.featureValue(for: "embedding")?.multiArrayValue,
@@ -779,8 +858,14 @@ struct SoftTokens: @unchecked Sendable {
         let channels = array.shape[channelAxis].intValue
         if array.dataType == .float16 {
             let source = array.dataPointer.assumingMemoryBound(to: Float16.self)
-            for c in 0..<channels {
-                for i in 0..<count { destination[c * stride + offset + i] = source[c * channelStride + i * tokenStride] }
+            if tokenStride == 1 {
+                for c in 0..<channels {
+                    (destination + c * stride + offset).update(from: source + c * channelStride, count: count)
+                }
+            } else {
+                for c in 0..<channels {
+                    for i in 0..<count { destination[c * stride + offset + i] = source[c * channelStride + i * tokenStride] }
+                }
             }
         } else {
             let source = array.dataPointer.assumingMemoryBound(to: Float.self)

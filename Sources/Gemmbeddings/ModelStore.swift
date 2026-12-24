@@ -35,6 +35,18 @@ struct Manifest: Codable, Sendable, Equatable {
 
     static let fileName = "manifest.json"
 
+    init(
+        format: Int, functions: [Function], files: [File] = [],
+        positionRows: Int? = nil, budgets: [Int]? = nil, frames: Int? = nil
+    ) {
+        self.format = format
+        self.functions = functions
+        self.files = files
+        self.positionRows = positionRows
+        self.budgets = budgets
+        self.frames = frames
+    }
+
     init(contentsOf url: URL) throws {
         do {
             self = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url))
@@ -100,9 +112,11 @@ public enum ModelStore {
     private static let weightsWhenCompiled = "weights/weight.bin"
 
     public static let defaultSource = URL(
-        string: "https://huggingface.co/nl1cs/gemmbeddings-text/resolve/a1df6eb1c7a7b17e2990a7539db5a76f2585bb39"
+        string: "https://huggingface.co/nl1cs/gemmbeddings-text/resolve/cc066bf79c1d2e5d2e56e8ebcad68c2eeb035311"
     )!
-    private static let unfusedVisionWeights = "8d539e49b2b3fa335614160663e02b4bb976a90c411fcc0b4d0f27a2b5fceb9a"
+    private static let supersededTextWeights: Set<String> = [
+        "6006672004e1ea3852b5459a03b45743ecf2eb415e0e2f3af3cdac013a707d8c"
+    ]
 
     public static var defaultDirectory: URL {
         URL.applicationSupportDirectory.appending(path: "Gemmbeddings", directoryHint: .isDirectory)
@@ -142,7 +156,10 @@ public enum ModelStore {
         guard let manifest = try? Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName)) else {
             return false
         }
-        if component == .vision, source == defaultSource, manifest.files.contains(where: { $0.sha256 == unfusedVisionWeights }) {
+        if component == .vision, manifest.format != 2 {
+            return false
+        }
+        if component == .text, source == defaultSource, manifest.files.contains(where: { supersededTextWeights.contains($0.sha256) }) {
             return false
         }
         let manager = FileManager.default
@@ -152,6 +169,37 @@ public enum ModelStore {
         }
         return sizesMatch && manager.fileExists(atPath: verifiedMarker(in: directory).path)
             && (wanted ?? manifest.packages).allSatisfy { compiledStamp($0, in: directory) == manifest.stamp(of: $0) }
+    }
+
+    static func installedVisionBudgets(in root: URL) -> [Int] {
+        let directory = Component.vision.directory(in: root)
+        guard let manifest = try? Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName)) else {
+            return []
+        }
+        let manager = FileManager.default
+        let sizesMatch = manifest.shared.allSatisfy { file in
+            let url = directory.appendingPathComponent(file.path)
+            return (try? manager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value == file.size
+        }
+        guard manifest.format == 2, sizesMatch, manager.fileExists(atPath: verifiedMarker(in: directory).path) else { return [] }
+        return manifest.functions.filter {
+            compiledStamp(visionPackage(name: $0.name), in: directory) == manifest.stamp(of: visionPackage(name: $0.name))
+        }.map(\.tokens).sorted()
+    }
+
+    static func hasInstalledVision(in root: URL) -> Bool {
+        !installedVisionBudgets(in: root).isEmpty
+    }
+
+    private static func hasInstalledText(in root: URL) -> Bool {
+        guard let manifest = try? Manifest(contentsOf: root.appendingPathComponent(Manifest.fileName)) else { return false }
+        let manager = FileManager.default
+        let sizesMatch = manifest.shared.allSatisfy { file in
+            let url = root.appendingPathComponent(file.path)
+            return (try? manager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value == file.size
+        }
+        guard sizesMatch, manager.fileExists(atPath: verifiedMarker(in: root).path) else { return false }
+        return manifest.packages.contains { compiledStamp($0, in: root) == manifest.stamp(of: $0) }
     }
 
     public static func isReady(_ capabilities: [Capability], in directory: URL) -> Bool {
@@ -233,16 +281,31 @@ public enum ModelStore {
     private static func pendingComponents(for capabilities: [Capability], in directory: URL, from source: URL) -> [Component] {
         let existingModels = models(for: capabilities, in: directory)
         return components(for: capabilities).filter { component in
-            if component == .text {
+            switch component {
+            case .text:
                 guard let existingModels else { return true }
-                return !isInstalled(.text, packages: packages(.text, existingModels), in: directory)
+                return !isInstalled(.text, packages: packages(.text, existingModels), in: directory, updatingFrom: source)
+            case .vision:
+                guard let existingModels else { return true }
+                return !isInstalled(.vision, packages: packages(.vision, existingModels), in: directory, updatingFrom: source)
+            case .audio:
+                return !isInstalled(.audio, packages: nil, in: directory, updatingFrom: source)
             }
-            return !isInstalled(component, packages: nil, in: directory, updatingFrom: source)
         }
     }
 
     private static func packages(_ component: Component, _ models: Set<String>) -> [String]? {
-        component == .text ? models.subtracting([Embedder.visionModel, Embedder.audioModel]).sorted().map(package(size:)) : nil
+        switch component {
+        case .text:
+            return models.filter {
+                $0 != Embedder.visionModel && $0 != Embedder.audioModel && !$0.hasPrefix("vision_")
+            }.sorted().map(package(size:))
+        case .vision:
+            let names = models.filter { $0.hasPrefix("vision_") }.sorted()
+            return names.isEmpty ? nil : names.map(visionPackage(name:))
+        case .audio:
+            return nil
+        }
     }
 
     @concurrent public static func prepare(
@@ -263,7 +326,7 @@ public enum ModelStore {
             try Task.checkCancellation()
             guard !(error is CancellationError), (error as? URLError)?.code != .cancelled,
                   root == defaultSource, isInstalled(capabilities, in: directory) else { throw error }
-            log.warning("keeping the installed vision model after update failure: \(error.localizedDescription)")
+            log.warning("keeping the installed model after update failure: \(error.localizedDescription)")
         }
         let targets = Self.models(for: capabilities, in: directory) ?? []
         var warmed = prepared(in: directory) ?? []
@@ -272,8 +335,16 @@ public enum ModelStore {
         progress?(.preparing)
         let embedder = try await Embedder.load(from: directory, configuration: configuration)
         for name in unwarmed {
-            try await embedder.load(names: [name])
-            await embedder.unload(names: [name])
+            if name.hasPrefix("vision_"), let budget = Int(name.dropFirst("vision_".count)) {
+                try await embedder.loadVision(budget: budget)
+                await embedder.unloadVision(budget: budget)
+            } else if name == Embedder.visionModel {
+                try await embedder.loadVision(for: capabilities)
+                await embedder.unload(names: [name])
+            } else {
+                try await embedder.load(names: [name])
+                await embedder.unload(names: [name])
+            }
             warmed.insert(name)
             try record(warmed, in: directory)
         }
@@ -302,21 +373,35 @@ public enum ModelStore {
 
     private static func models(for capabilities: [Capability], in directory: URL) -> Set<String>? {
         guard let manifest = try? Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName)) else { return nil }
-        return models(for: capabilities, in: manifest)
+        let vision = try? Manifest(contentsOf: Component.vision.directory(in: directory).appendingPathComponent(Manifest.fileName))
+        let installedText = Set(manifest.functions.map(\.name).filter {
+            compiledStamp(package(size: $0), in: directory) == manifest.stamp(of: package(size: $0))
+        })
+        return models(for: capabilities, in: manifest, vision: vision, installedText: installedText)
     }
 
-    static func models(for capabilities: [Capability], in manifest: Manifest) -> Set<String> {
+    static func visionModels(for capabilities: [Capability], in manifest: Manifest) -> Set<String> {
+        guard manifest.format == 2 else { return [Embedder.visionModel] }
+        let available = manifest.budgets ?? manifest.functions.map(\.tokens).sorted()
+        let selected = Set(Embedder.visionBudgets(for: capabilities, among: available))
+        return Set(manifest.functions.filter { selected.contains($0.tokens) }.map(\.name))
+    }
+
+    static func models(
+        for capabilities: [Capability], in manifest: Manifest, vision: Manifest? = nil, installedText: Set<String> = []
+    ) -> Set<String> {
         let functions = manifest.functions.sorted { $0.tokens < $1.tokens }
         var textModels = Set<String>()
         var mediaModels = Set<String>()
         var cappedImages: [ImageDetail] = []
+        var needsVision = false
         for capability in capabilities {
             switch capability {
             case .imagesUpTo(let detail):
-                mediaModels.insert(Embedder.visionModel)
+                needsVision = true
                 cappedImages.append(detail)
             case .images:
-                mediaModels.insert(Embedder.visionModel)
+                needsVision = true
                 textModels.formUnion(Embedder.textFunctions(for: .images, among: functions))
             case .audio:
                 mediaModels.insert(Embedder.audioModel)
@@ -325,8 +410,16 @@ public enum ModelStore {
                 textModels.formUnion(Embedder.textFunctions(for: capability, among: functions))
             }
         }
+        if needsVision {
+            if let vision, vision.format == 2 {
+                mediaModels.formUnion(visionModels(for: capabilities, in: vision))
+            } else {
+                mediaModels.insert(Embedder.visionModel)
+            }
+        }
+        let availableText = textModels.union(installedText)
         for detail in cappedImages {
-            textModels.formUnion(Embedder.textFunctions(for: .imagesUpTo(detail), among: functions, installed: textModels))
+            textModels.formUnion(Embedder.textFunctions(for: .imagesUpTo(detail), among: functions, installed: availableText))
         }
         return textModels.union(mediaModels)
     }
@@ -335,8 +428,23 @@ public enum ModelStore {
         "\(Component.text.package).\(name).mlpackage"
     }
 
+    static func visionPackage(name: String) -> String {
+        "\(Component.vision.package).\(name).mlpackage"
+    }
+
     private static func model(in package: String, of component: Component) -> String {
-        component == .text ? String(package.dropFirst(component.package.count + 1).dropLast(".mlpackage".count)) : component.rawValue
+        switch component {
+        case .text:
+            return String(package.dropFirst(component.package.count + 1).dropLast(".mlpackage".count))
+        case .vision:
+            let prefix = component.package + "."
+            if package.hasPrefix(prefix) {
+                return String(package.dropFirst(prefix.count).dropLast(".mlpackage".count))
+            }
+            return component.rawValue
+        case .audio:
+            return component.rawValue
+        }
     }
 
     public static var backgroundSessionIdentifier: String {
@@ -412,7 +520,7 @@ public enum ModelStore {
         let component: Component
         let base: URL
         let directory: URL
-        let replacingVision: Bool
+        let replacing: Bool
         let remoteManifest: URL
         let existing: [Manifest.File]
         let missing: [Manifest.File]
@@ -433,19 +541,32 @@ public enum ModelStore {
         let remote = try await fetch(base.appendingPathComponent(Manifest.fileName), headers: headers, session: session ?? .shared)
         do {
             let manifest = try Manifest(contentsOf: remote)
-            let wanted =
+            let unchanged = (try? Manifest(contentsOf: manifestURL)) == manifest
+            let installedText: Set<String> =
+                if component == .text, unchanged {
+                    Set(manifest.functions.map(\.name).filter {
+                        compiledStamp(package(size: $0), in: directory) == manifest.stamp(of: package(size: $0))
+                    })
+                } else {
+                    []
+                }
+            let wanted: [String] =
                 if component == .text, let capabilities {
-                    packages(.text, models(for: capabilities, in: manifest)) ?? manifest.packages
+                    packages(.text, models(for: capabilities, in: manifest, installedText: installedText)) ?? manifest.packages
+                } else if component == .vision, manifest.format == 2, let capabilities {
+                    packages(.vision, visionModels(for: capabilities, in: manifest)) ?? manifest.packages
                 } else {
                     manifest.packages
                 }
-            let unchanged = (try? Manifest(contentsOf: manifestURL)) == manifest
             if unchanged, isInstalled(component, packages: wanted, in: rootDirectory) {
                 try? manager.removeItem(at: remote)
                 return nil
             }
-            let replacingVision = component == .vision && !unchanged && isInstalled(.vision, in: rootDirectory)
-            if prepareDirectory, !unchanged, !replacingVision {
+            let replacing = !unchanged && (
+                (component == .vision && manager.fileExists(atPath: manifestURL.path)) ||
+                (component == .text && hasInstalledText(in: rootDirectory))
+            )
+            if prepareDirectory, !unchanged, !replacing {
                 try? manager.removeItem(at: verifiedMarker(in: directory))
             }
 
@@ -464,7 +585,7 @@ public enum ModelStore {
                 }
             }
             return DownloadPlan(
-                component: component, base: base, directory: directory, replacingVision: replacingVision,
+                component: component, base: base, directory: directory, replacing: replacing,
                 remoteManifest: remote, existing: existing, missing: missing, totalBytes: total)
         } catch {
             try? manager.removeItem(at: remote)
@@ -476,18 +597,29 @@ public enum ModelStore {
         _ plan: DownloadPlan, keyPrefix: String, session: URLSession?, headers: [String: String], tracker: FileProgress
     ) async throws {
         let manager = FileManager.default
-        let directory = plan.replacingVision
-            ? plan.directory.deletingLastPathComponent().appendingPathComponent(".gemmbeddings-vision-update")
-            : plan.directory
+        let directory: URL =
+            if plan.replacing, plan.component == .vision {
+                plan.directory.deletingLastPathComponent().appendingPathComponent(".gemmbeddings-vision-update")
+            } else if plan.replacing, plan.component == .text {
+                plan.directory.appendingPathComponent(".gemmbeddings-text-update")
+            } else {
+                plan.directory
+            }
         defer {
-            if plan.replacingVision { try? manager.removeItem(at: directory) }
+            if plan.replacing { try? manager.removeItem(at: directory) }
         }
-        if plan.replacingVision {
+        if plan.replacing {
             if manager.fileExists(atPath: directory.path) { try manager.removeItem(at: directory) }
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
             for file in plan.existing {
+                let source = plan.directory.appendingPathComponent(file.path)
                 let target = directory.appendingPathComponent(file.path)
                 try manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try manager.copyItem(at: plan.directory.appendingPathComponent(file.path), to: target)
+                do {
+                    try manager.linkItem(at: source, to: target)
+                } catch {
+                    try manager.copyItem(at: source, to: target)
+                }
             }
         }
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -523,8 +655,38 @@ public enum ModelStore {
         try manager.copyItem(at: plan.remoteManifest, to: manifestURL)
         try await compileIfNeeded(plan.component, directory: directory)
         finish(plan.component, directory: directory)
-        if plan.replacingVision {
+        if plan.replacing, plan.component == .vision {
             _ = try manager.replaceItemAt(plan.directory, withItemAt: directory)
+            let root = plan.directory.deletingLastPathComponent()
+            if let warmed = prepared(in: root) {
+                try record(warmed.filter { $0 != Embedder.visionModel && !$0.hasPrefix("vision_") }, in: root)
+            }
+        } else if plan.replacing, plan.component == .text {
+            let newManifest = try Manifest(contentsOf: manifestURL)
+            let reused = Set(plan.existing.map { String($0.path.prefix { $0 != "/" }) })
+            let stagedItems = try manager.contentsOfDirectory(atPath: directory.path)
+            for item in stagedItems
+            where item != Manifest.fileName && item != verifiedMarker(in: directory).lastPathComponent && !reused.contains(item) {
+                let source = directory.appendingPathComponent(item)
+                let destination = plan.directory.appendingPathComponent(item)
+                if manager.fileExists(atPath: destination.path) { try manager.removeItem(at: destination) }
+                try manager.moveItem(at: source, to: destination)
+            }
+            let validCompiled = Set(newManifest.packages.map { compiledURL($0, in: plan.directory).lastPathComponent })
+            for item in (try? manager.contentsOfDirectory(atPath: plan.directory.path)) ?? []
+            where item.hasPrefix(Component.text.package) && item.hasSuffix(".mlmodelc") {
+                let name = String(item.dropLast(".mlmodelc".count)) + ".mlpackage"
+                if !validCompiled.contains(item) || compiledStamp(name, in: plan.directory) != newManifest.stamp(of: name) {
+                    try? manager.removeItem(at: plan.directory.appendingPathComponent(item))
+                }
+            }
+            let targetManifest = plan.directory.appendingPathComponent(Manifest.fileName)
+            if manager.fileExists(atPath: targetManifest.path) { try manager.removeItem(at: targetManifest) }
+            try manager.moveItem(at: manifestURL, to: targetManifest)
+            manager.createFile(atPath: verifiedMarker(in: plan.directory).path, contents: Data())
+            if let warmed = prepared(in: plan.directory) {
+                try record(warmed.filter { $0 == Embedder.visionModel || $0 == Embedder.audioModel || $0.hasPrefix("vision_") }, in: plan.directory)
+            }
         }
     }
 
@@ -559,7 +721,9 @@ public enum ModelStore {
         if let manifest = try? Manifest(contentsOf: directory.appendingPathComponent(Manifest.fileName)) {
             names += manifest.shared.map { String($0.path.prefix { $0 != "/" }) }
             if let prepared = prepared(in: root) {
-                try record(prepared.subtracting(manifest.packages.map { model(in: $0, of: component) }), in: root)
+                var removed = Set(manifest.packages.map { model(in: $0, of: component) })
+                if component == .vision { removed.insert(Embedder.visionModel) }
+                try record(prepared.subtracting(removed), in: root)
             }
         }
         for name in Set(names) {
@@ -574,6 +738,10 @@ public enum ModelStore {
 
     static func compiledURL(size name: String, in directory: URL) -> URL {
         compiledURL(package(size: name), in: directory)
+    }
+
+    static func compiledURL(vision name: String, in directory: URL) -> URL {
+        compiledURL(visionPackage(name: name), in: directory)
     }
 
     private static func compiledURL(_ package: String, in directory: URL) -> URL {
@@ -622,7 +790,9 @@ public enum ModelStore {
             }
             let root = component == .text ? directory : directory.deletingLastPathComponent()
             if let prepared = prepared(in: root) {
-                try record(prepared.subtracting([model(in: package, of: component)]), in: root)
+                var stale: Set<String> = [model(in: package, of: component)]
+                if component == .vision { stale.insert(Embedder.visionModel) }
+                try record(prepared.subtracting(stale), in: root)
             }
         }
     }
@@ -677,15 +847,21 @@ public enum ModelStore {
 private actor DirectoryGate {
     static let downloads = DirectoryGate()
     static let compiles = DirectoryGate()
-    private var running: [URL: Task<Void, any Error>] = [:]
+    private var running: [URL: Task<Void, Never>] = [:]
 
     func run(_ key: URL, _ work: @escaping @Sendable () async throws -> Void) async throws {
-        while let task = running[key] {
+        let previous = running[key]
+        let task = Task<Void, any Error> {
+            await previous?.value
+            try await work()
+        }
+        let marker = Task<Void, Never> {
             _ = try? await task.value
         }
-        let task = Task { try await work() }
-        running[key] = task
-        defer { running[key] = nil }
+        running[key] = marker
+        defer {
+            if running[key] == marker { running[key] = nil }
+        }
         try await task.value
     }
 }

@@ -36,7 +36,32 @@ let matches = Similarity.topK(query: query, in: docs, limit: 3)
 
 `Embedder.load(for:)` downloads, verifies, compiles, and warms only the model buckets required by the listed capabilities, caching them in `ModelStore.defaultDirectory`. Models stay lazy-loaded until first use unless `preload: true` is passed.
 
-Text alone is ~253 MB, images add ~315 MB, and audio adds ~173 MB.
+Text alone is ~258 MB (253 MB for queries + 512-token documents), images add ~168 MB, and audio adds ~173 MB.
+
+## Benchmarks
+
+All three modalities run on the Apple Neural Engine (foreground and iOS background match bit-for-bit, `maxDiff = 0`, worst cosine ≥ 0.9980 against fp32 across all tested text, image, and audio fixtures).
+
+### iPhone 13 (A15, Neural Engine)
+
+| Model | Foreground | iOS Background | RAM | Cached Load |
+|---|---:|---:|---:|---:|
+| Text 64 tokens (`pal6`) | 4.2 ms | 9.8 ms | 12 MB | 146 ms |
+| Text 288 tokens (`pal6`) | 15.4 ms | 27.9 ms | 13 MB | 143 ms |
+| Text 512 tokens (`pal6`) | 27.1 ms | 38.2 ms | 15 MB | 146 ms |
+| Vision 70 tokens (`w8`) | 32.7 ms | 45.9 ms | 14 MB | 130 ms |
+| Vision 140 tokens (`w8`) | 120.3 ms | 129.9 ms | 20 MB | 137 ms |
+| Vision 280 tokens (`w8`) | 355.9 ms | 363.8 ms | 29 MB | 130 ms |
+
+### M5 Mac (Neural Engine, through `Embedder`)
+
+| Input | Median |
+|---|---:|
+| Search query (64 tokens) | 2.25 ms |
+| 512-token document | 18.0 ms |
+| 1152-token document | 63.1 ms |
+| Image (70 / 140 / 280 / 560 / 1120 tokens) | 24 / 90 / 268 / 900 / 5,200 ms |
+| 30 s audio clip | 96 ms (76 ms/clip in 6-clip batches) |
 
 ## Inputs & Batching
 
@@ -50,7 +75,7 @@ All modalities go through `Input`:
 
 ### Streaming & Per-Item Errors
 
-`embedder.embeddings(_:)` returns an `Embeddings` `AsyncSequence` that overlaps CPU decoding, GPU vision / ANE audio encoding, and packed ANE text inference. Results arrive as they finish (not necessarily in input order):
+`embedder.embeddings(_:)` returns an `Embeddings` `AsyncSequence` that overlaps CPU decoding, ANE vision / audio encoding, and packed ANE text inference. Results arrive as they finish (not necessarily in input order):
 
 ```swift
 for try await item in embedder.embeddings(inputs) {
@@ -89,10 +114,11 @@ Use `ModelStore` and `Embedder.Configuration` when your app manages setup UI, st
 let config = Embedder.Configuration(
     dimensions: .d512,
     textComputeUnits: .cpuAndNeuralEngine,
-    visionComputeUnits: .cpuAndGPU,
+    visionComputeUnits: .cpuAndNeuralEngine,
     audioComputeUnits: .cpuAndNeuralEngine,
     maxPreparationMemory: 512 << 20,
     maxLoadedTextModels: 2,
+    maxLoadedVisionModels: 1,
     idleUnload: .seconds(300),
     unloadOnMemoryPressure: true
 )
@@ -115,6 +141,15 @@ if !ModelStore.isReady(capabilities, in: directory) {
 let embedder = try await Embedder.load(from: directory, configuration: config)
 ```
 
+For offline startup or iOS background tasks where you only want to run if models are already installed (without triggering downloads):
+
+```swift
+if let embedder = try await Embedder.loadIfInstalled(for: [.queries, .documentsUpTo(500)], in: directory, configuration: config) {
+    let hasImages = embedder.isInstalled(.imagesUpTo(.standard))
+    _ = hasImages
+}
+```
+
 ### Manual Load & Unload
 
 Load or evict by `Capability` or by exact `Embedder.Resource` (`.text(tokens:)`, `.vision`, `.audio`):
@@ -132,8 +167,10 @@ let inMemory = await embedder.loadedResources
 
 ### Model Storage & Background Downloads
 
-- `ModelStore.isInstalled(_ capabilities:in:)` checks for a verified local model. `ModelStore.isReady(_:in:)` also checks for a pending vision upgrade and the current OS warmup. Pass `from:` when checking a custom source.
-- The default vision model combines attention and feed-forward weights during conversion. The first image setup with the original model downloads about 304 MB once. The existing model remains available while the replacement downloads and compiles. Text and audio models stay in place.
+- `ModelStore.isInstalled(_ capabilities:in:)` checks for a verified local model. `ModelStore.isReady(_:in:)` also checks for pending default-source model upgrades and the current OS warmup. Pass `from:` when checking a custom source.
+- Text and vision both split into per-size packages sharing one `weight.bin` each (`format: 2`), so `[.imagesUpTo(.standard)]` only downloads, compiles, and warms the 70 / 140 / 280 token vision buckets, and `.auto` detail automatically caps to the largest installed vision budget.
+- Upgrading from earlier default models stages and compiles the replacement before swapping it in, keeping the existing model working if an update fails offline.
+- All three modalities default to `.cpuAndNeuralEngine`, so text, image, and audio embedding work in iOS background tasks as well as the foreground.
 - `ModelStore.download(_ capabilities:...)` downloads and compiles without running ANE warmup; `ModelStore.install(_:from:)` verifies and compiles a pre-bundled local folder offline.
 - `ModelStore.diskSize(of:in:)` reports actual bytes on disk (deduplicating hard-linked weights across compiled buckets).
 - `ModelStore.remove(_:from:)` deletes a component from disk.

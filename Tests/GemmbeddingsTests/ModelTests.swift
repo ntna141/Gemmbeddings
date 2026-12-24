@@ -5,33 +5,68 @@ import Testing
 
 let modelDirectory = ProcessInfo.processInfo.environment["GEMMBEDDINGS_MODEL_DIR"].map { URL(fileURLWithPath: $0) }
 
-@Test func onlyDefaultImageSetupUpgradesUnfusedWeights() throws {
+@Test func onlyDefaultSetupUpgradesSupersededModels() throws {
     let manager = FileManager.default
     let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? manager.removeItem(at: root) }
-    func install(_ folder: URL, _ package: String, _ digest: String) throws {
+    func install(_ folder: URL, _ package: String, _ digest: String, format: Int = 1) throws {
         let compiled = folder.appendingPathComponent(package + ".mlmodelc")
         try manager.createDirectory(at: compiled, withIntermediateDirectories: true)
         let manifest = """
-        {"format":1,"functions":[{"name":"embed_512","tokens":512,"slots":1}],
+        {"format":\(format),"functions":[{"name":"embed_512","tokens":512,"slots":1}],
          "files":[{"path":"\(package).mlpackage/Data/com.apple.CoreML/weights/weight.bin","size":1,"sha256":"\(digest)"}]}
         """
         try Data(manifest.utf8).write(to: folder.appendingPathComponent("manifest.json"))
         try Data(digest.utf8).write(to: compiled.appendingPathComponent("gemmbeddings-manifest"))
         try Data().write(to: folder.appendingPathComponent(".gemmbeddings-verified"))
     }
+    func installVisionV2(_ folder: URL, installed: [Int], digest: String) throws {
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([0]).write(to: folder.appendingPathComponent("weight.bin"))
+        var functions: [[String: Any]] = []
+        var files: [[String: Any]] = [["path": "weight.bin", "size": 1, "sha256": digest]]
+        for b in ImageDetail.budgets {
+            let name = "vision_\(b)"
+            let pkg = "GemmbeddingsVision.\(name)"
+            let specHash = "spec-\(b)"
+            functions.append(["name": name, "tokens": b, "slots": 1, "patches": b * 9])
+            files.append(["path": "\(pkg).mlpackage/model.mlmodel", "size": 1, "sha256": specHash])
+            if installed.contains(b) {
+                let compiled = folder.appendingPathComponent(pkg + ".mlmodelc")
+                try manager.createDirectory(at: compiled, withIntermediateDirectories: true)
+                let stamp = [digest, specHash].sorted().joined(separator: ",")
+                try Data(stamp.utf8).write(to: compiled.appendingPathComponent("gemmbeddings-manifest"))
+            }
+        }
+        let manifest: [String: Any] = ["format": 2, "functions": functions, "budgets": ImageDetail.budgets, "positionRows": 3360, "files": files]
+        try JSONSerialization.data(withJSONObject: manifest).write(to: folder.appendingPathComponent("manifest.json"))
+        try Data().write(to: folder.appendingPathComponent(".gemmbeddings-verified"))
+    }
     let vision = root.appendingPathComponent("vision")
-    try install(root, "GemmbeddingsText.embed_512", "text")
-    try install(vision, "GemmbeddingsVision", "8d539e49b2b3fa335614160663e02b4bb976a90c411fcc0b4d0f27a2b5fceb9a")
+    try install(root, "GemmbeddingsText.embed_512", "6006672004e1ea3852b5459a03b45743ecf2eb415e0e2f3af3cdac013a707d8c", format: 2)
+    try install(vision, "GemmbeddingsVision", "36369fd40ead4f5bf1c24f0e10ebdc91c6c6e58e9886f0f42196c0c7e9dd6be5", format: 1)
     let record = ProcessInfo.processInfo.operatingSystemVersionString + "\nembed_512\nvision"
     try Data(record.utf8).write(to: root.appendingPathComponent(".gemmbeddings-prepared"))
     let uses: [Capability] = [.imagesUpTo(.standard)]
-    #expect(ModelStore.isInstalled(uses, in: root))
+    let custom = URL(fileURLWithPath: "/custom")
+    #expect(!ModelStore.isInstalled(uses, in: root))
+    #expect(ModelStore.isInstalled([.queries], in: root))
+    #expect(!ModelStore.isReady([.queries], in: root))
+    #expect(ModelStore.isReady([.queries], in: root, from: custom))
+    #expect(!ModelStore.isReady(uses, in: root))
+    #expect(!ModelStore.isReady(uses, in: root, from: custom))
+
+    try install(root, "GemmbeddingsText.embed_512", "new-text-weights", format: 2)
     #expect(ModelStore.isReady([.queries], in: root))
     #expect(!ModelStore.isReady(uses, in: root))
-    #expect(ModelStore.isReady(uses, in: root, from: URL(fileURLWithPath: "/custom")))
-    try install(vision, "GemmbeddingsVision", "36369fd40ead4f5bf1c24f0e10ebdc91c6c6e58e9886f0f42196c0c7e9dd6be5")
+
+    try manager.removeItem(at: vision)
+    try installVisionV2(vision, installed: [70, 140, 280], digest: "ane-vision-weights")
+    let v2Record = ProcessInfo.processInfo.operatingSystemVersionString + "\nembed_512\nvision_70\nvision_140\nvision_280"
+    try Data(v2Record.utf8).write(to: root.appendingPathComponent(".gemmbeddings-prepared"))
+    #expect(ModelStore.isInstalled(uses, in: root))
     #expect(ModelStore.isReady(uses, in: root))
+    #expect(!ModelStore.isReady([.images], in: root))
 }
 
 struct Fixture: Decodable {

@@ -104,7 +104,7 @@ struct AudioAssets: Sendable {
 }
 
 struct VisionAssets: Sendable {
-    let modelURL: URL
+    let budgetURLs: [Int: URL]
     let budgets: [Int]
     let positions: PositionTable
 }
@@ -123,7 +123,17 @@ extension Embedder {
     }
 
     @concurrent public func load(_ capabilities: [Capability]) async throws {
-        try await load(names: requiredModels(for: capabilities))
+        let names = requiredModels(for: capabilities)
+        let nonVision = names.filter { $0 != Self.visionModel }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            if !nonVision.isEmpty {
+                group.addTask { try await self.load(names: nonVision) }
+            }
+            if names.contains(Self.visionModel) {
+                group.addTask { try await self.loadVision(for: capabilities) }
+            }
+            try await group.waitForAll()
+        }
     }
 
     public func unload(_ capability: Capability) {
@@ -211,16 +221,40 @@ extension Embedder {
             filters: try MelFilters(url: folder.appendingPathComponent(ModelStore.melFile)))
     }
 
-    static func loadVisionAssets(in directory: URL) async throws -> VisionAssets {
-        guard ModelStore.isInstalled(.vision, in: directory) else { throw GemmbeddingsError.notInstalled("vision") }
-        let folder = ModelStore.Component.vision.directory(in: directory)
-        try await ModelStore.compileIfNeeded(.vision, directory: folder)
-        let manifest = try Manifest(contentsOf: folder.appendingPathComponent(Manifest.fileName))
-        guard let rows = manifest.positionRows, let budgets = manifest.budgets else {
-            throw GemmbeddingsError.invalidAsset("vision manifest has no positionRows or budgets")
+    static func visionBudgets(for capabilities: [Capability], among available: [Int]) -> [Int] {
+        var maxBudget = 0
+        for capability in capabilities {
+            switch capability {
+            case .images: return available
+            case .imagesUpTo(let detail):
+                maxBudget = max(maxBudget, detail.tokens ?? (available.last ?? ImageDetail.budgets.last!))
+            default: break
+            }
         }
-        return VisionAssets(
-            modelURL: ModelStore.compiledURL(.vision, in: folder), budgets: budgets,
-            positions: try PositionTable(url: folder.appendingPathComponent(ModelStore.positionsFile), rows: rows))
+        guard maxBudget > 0 else { return available }
+        let selected = available.filter { $0 <= maxBudget }
+        return selected.isEmpty ? Array(available.prefix(1)) : selected
+    }
+
+    static func loadVisionAssets(in directory: URL) async throws -> VisionAssets {
+        let folder = ModelStore.Component.vision.directory(in: directory)
+        let manifestURL = folder.appendingPathComponent(Manifest.fileName)
+        guard FileManager.default.fileExists(atPath: manifestURL.path) else {
+            throw GemmbeddingsError.notInstalled("vision")
+        }
+        try await ModelStore.compileIfNeeded(.vision, directory: folder)
+        let manifest = try Manifest(contentsOf: manifestURL)
+        guard manifest.format == 2 else { throw GemmbeddingsError.notInstalled("vision") }
+        guard let rows = manifest.positionRows else {
+            throw GemmbeddingsError.invalidAsset("vision manifest has no positionRows")
+        }
+        let installedBudgets = ModelStore.installedVisionBudgets(in: directory)
+        guard !installedBudgets.isEmpty else { throw GemmbeddingsError.notInstalled("vision") }
+        let positions = try PositionTable(url: folder.appendingPathComponent(ModelStore.positionsFile), rows: rows)
+        let installedSet = Set(installedBudgets)
+        let urls = Dictionary(uniqueKeysWithValues: manifest.functions.filter { installedSet.contains($0.tokens) }.map {
+            ($0.tokens, ModelStore.compiledURL(vision: $0.name, in: folder))
+        })
+        return VisionAssets(budgetURLs: urls, budgets: installedBudgets, positions: positions)
     }
 }

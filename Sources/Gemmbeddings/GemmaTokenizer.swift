@@ -12,6 +12,7 @@ final class GemmaTokenizer: Sendable {
     private let unkId: Int32
     private let spaceId: Int32
     private let byteIds: [Int32]
+    private let asciiIds: [Int32]
     private let scalarCount: Int
     private let scalars: Int
     private let starts: Int
@@ -50,6 +51,17 @@ final class GemmaTokenizer: Sendable {
         scalars = Self.header
         starts = scalars + scalarCount * 8
         merges = starts + (Int(fields[7]) + 1) * 4
+        let count = Int(fields[6])
+        var ascii = [Int32](repeating: -1, count: 128)
+        flat.withUnsafeBytes { raw in
+            for i in 0..<count {
+                let value = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: Self.header + i * 8, as: UInt32.self))
+                if value >= 128 { break }
+                ascii[Int(value)] = Int32(littleEndian: raw.loadUnaligned(fromByteOffset: Self.header + i * 8 + 4, as: Int32.self))
+            }
+        }
+        ascii[32] = fields[4]
+        asciiIds = ascii
     }
 
     private func id(of scalar: Unicode.Scalar, in raw: UnsafeRawBufferPointer) -> Int32? {
@@ -99,9 +111,16 @@ final class GemmaTokenizer: Sendable {
     func tokenize(_ text: String) -> [Int32] {
         flat.withUnsafeBytes { raw in
             var ids: [Int32] = []
+            ids.reserveCapacity(text.utf8.count)
             for scalar in text.unicodeScalars {
-                if scalar == " " {
-                    ids.append(spaceId)
+                let value = scalar.value
+                if value < 128 {
+                    let id = asciiIds[Int(value)]
+                    if id >= 0 {
+                        ids.append(id)
+                    } else {
+                        ids.append(byteIds[Int(value)])
+                    }
                 } else if let id = id(of: scalar, in: raw) {
                     ids.append(id)
                 } else {
@@ -122,26 +141,25 @@ final class GemmaTokenizer: Sendable {
         var heap = MergeHeap()
         for index in 0..<(count - 1) {
             if let merge = rule(ids[index], ids[index + 1], in: raw) {
-                heap.push(.init(rank: merge.rank, position: Int32(index), left: ids[index], right: ids[index + 1]))
+                heap.push(.init(rank: merge.rank, position: Int32(index), left: ids[index], right: ids[index + 1], merged: merge.id))
             }
         }
         while let candidate = heap.pop() {
             let position = Int(candidate.position)
             let right = next[position]
-            guard alive[position], right < count, ids[position] == candidate.left, ids[right] == candidate.right,
-                let merge = rule(candidate.left, candidate.right, in: raw)
+            guard alive[position], right < count, ids[position] == candidate.left, ids[right] == candidate.right
             else { continue }
-            ids[position] = merge.id
+            ids[position] = candidate.merged
             alive[right] = false
             next[position] = next[right]
             if next[right] < count { previous[next[right]] = position }
             let before = previous[position]
             if before >= 0, let pair = rule(ids[before], ids[position], in: raw) {
-                heap.push(.init(rank: pair.rank, position: Int32(before), left: ids[before], right: ids[position]))
+                heap.push(.init(rank: pair.rank, position: Int32(before), left: ids[before], right: ids[position], merged: pair.id))
             }
             let after = next[position]
             if after < count, let pair = rule(ids[position], ids[after], in: raw) {
-                heap.push(.init(rank: pair.rank, position: Int32(position), left: ids[position], right: ids[after]))
+                heap.push(.init(rank: pair.rank, position: Int32(position), left: ids[position], right: ids[after], merged: pair.id))
             }
         }
         var result: [Int32] = []
@@ -162,6 +180,7 @@ private struct MergeHeap {
         let position: Int32
         let left: Int32
         let right: Int32
+        let merged: Int32
 
         func precedes(_ other: Entry) -> Bool {
             rank != other.rank ? rank < other.rank : position < other.position
