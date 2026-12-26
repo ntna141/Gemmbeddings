@@ -130,21 +130,6 @@ struct VisionTests {
         #expect(cosine(pages[0], direct) >= 0.97)
     }
 
-    @Test func imageTiming() async throws {
-        let embedder = try await VisionShared.shared.full()
-        let image = try ImageSource.image(at: try fixtureImageURL("photo.png"))
-        for detail in ImageDetail.allCases where detail != .auto {
-            _ = try await embedder.embed(.image(image, detail: detail))
-            var times: [Double] = []
-            for _ in 0..<5 {
-                let start = Date()
-                _ = try await embedder.embed(.image(image, detail: detail))
-                times.append(Date().timeIntervalSince(start) * 1000)
-            }
-            print("image embedding \(detail) (\(detail.tokens!) tokens), warm: median \(times.sorted()[2]) ms")
-        }
-    }
-
     @Test func photoFilesKeepTheirOrientation() async throws {
         let embedder = try await VisionShared.shared.full()
         let source = try ImageSource.image(at: try fixtureImageURL("photo.png"))

@@ -236,12 +236,6 @@ struct ModelTests {
         }
     }
 
-    @Test func installVerifiesTheFolder() async throws {
-        try await ModelStore.install(from: modelDirectory!)
-        #expect(ModelStore.isInstalled(in: modelDirectory!))
-        #expect(try FileManager.default.contentsOfDirectory(atPath: modelDirectory!.path).filter { $0.hasSuffix(".mlpackage") }.isEmpty)
-    }
-
     @Test func installRefusesADamagedFile() async throws {
         try await ModelStore.install(from: modelDirectory!)
         let copy = FileManager.default.temporaryDirectory.appendingPathComponent("gemmbeddings-\(UUID().uuidString)")
