@@ -284,7 +284,9 @@ public actor Embedder {
     }
 
     public func unload() {
-        unload(keys: loadedKeys)
+        var keys = loadedKeys
+        if visionModels.isEmpty, visionAssetsTask != nil { keys.append(.vision) }
+        unload(keys: keys)
     }
 
     @concurrent func load(names: [String]? = nil) async throws {
@@ -292,8 +294,8 @@ public actor Embedder {
     }
 
     func unload(names: [String]? = nil) {
-        let keys = names.map { $0.compactMap { ModelKey(validating: $0, functions: functions) } } ?? loadedKeys
-        unload(keys: keys)
+        guard let names else { return unload() }
+        unload(keys: names.compactMap { ModelKey(validating: $0, functions: functions) })
     }
 
     @concurrent private func load(keys: [ModelKey]) async throws {
@@ -371,18 +373,16 @@ public actor Embedder {
         }
     }
 
+    static func touch<Key: Equatable>(_ key: Key, in order: inout [Key], limit: Int?) -> Key? {
+        guard let limit else { return nil }
+        order.removeAll { $0 == key }
+        order.append(key)
+        return order.count > max(1, limit) ? order.removeFirst() : nil
+    }
+
     private func touchTextModel(_ name: String) {
-        textOrder.removeAll { $0 == name }
-        textOrder.append(name)
-        guard let limit = configuration.maxLoadedTextModels else { return }
-        let cap = max(limit, 1)
-        var evicted: [ModelKey] = []
-        while textModels.count > cap, let oldest = textOrder.first(where: { $0 != name }) {
-            textOrder.removeAll { $0 == oldest }
-            evicted.append(.text(oldest))
-        }
-        if !evicted.isEmpty {
-            unload(keys: evicted)
+        if let oldest = Self.touch(name, in: &textOrder, limit: configuration.maxLoadedTextModels) {
+            unload(keys: [.text(oldest)])
         }
     }
 
@@ -395,9 +395,9 @@ public actor Embedder {
                 textModels[function.name] = $0
                 if $0 == nil { textOrder.removeAll { $0 == function.name } }
             },
+            touch: { touchTextModel(function.name) },
             load: { try await Self.loadTextModel(name: function.name, directory: directory, computeUnits: computeUnits) }
         )
-        touchTextModel(function.name)
         let inputs: Inputs
         if var bucket = inputPool[function.name], let reused = bucket.popLast() {
             inputPool[function.name] = bucket.isEmpty ? nil : bucket
@@ -436,9 +436,9 @@ public actor Embedder {
                 textModels[name] = $0
                 if $0 == nil { textOrder.removeAll { $0 == name } }
             },
+            touch: { touchTextModel(name) },
             load: { try await Self.loadTextModel(name: name, directory: directory, computeUnits: computeUnits) }
         )
-        touchTextModel(name)
         return (loaded.model, ropeTables())
     }
 
@@ -452,19 +452,9 @@ public actor Embedder {
     }
 
     private func touchVisionModel(_ key: Int) {
-        visionOrder.removeAll { $0 == key }
-        visionOrder.append(key)
-        guard let limit = configuration.maxLoadedVisionModels else { return }
-        let cap = max(limit, 1)
-        var evicted: [any Sendable] = []
-        while visionModels.count > cap, let oldest = visionOrder.first(where: { $0 != key }) {
-            visionOrder.removeAll { $0 == oldest }
-            if let task = visionModels.removeValue(forKey: oldest) {
-                evicted.append(task)
-            }
+        if let oldest = Self.touch(key, in: &visionOrder, limit: configuration.maxLoadedVisionModels) {
+            unloadVision(budget: oldest)
         }
-        guard !evicted.isEmpty else { return }
-        releaseInBackground(evicted)
     }
 
     private func releaseInBackground(_ released: [any Sendable]) {
@@ -491,9 +481,9 @@ public actor Embedder {
                 visionModels[budget] = $0
                 if $0 == nil { visionOrder.removeAll { $0 == budget } }
             },
+            touch: { touchVisionModel(budget) },
             load: { try await Self.loadModel(at: url, computeUnits: units) }
         )
-        touchVisionModel(budget)
         return loaded
     }
 
@@ -530,6 +520,7 @@ public actor Embedder {
     private func cached<Value: Sendable>(
         get: () -> Task<Value, any Error>?,
         set: (Task<Value, any Error>?) -> Void,
+        touch: () -> Void = {},
         load: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
         let task: Task<Value, any Error>
@@ -542,7 +533,10 @@ public actor Embedder {
         }
         do {
             let loaded = try await task.value
-            syncIdleTimer(reset: true)
+            if get() == task {
+                touch()
+                syncIdleTimer(reset: true)
+            }
             return loaded
         } catch {
             if get() == task {
@@ -554,7 +548,7 @@ public actor Embedder {
         }
     }
 
-    private var hasLoadedResources: Bool {
+    var hasLoadedResources: Bool {
         !textModels.isEmpty || !visionModels.isEmpty || visionAssetsTask != nil || audioTask != nil
     }
 
