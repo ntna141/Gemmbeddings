@@ -123,6 +123,10 @@ extension Embedder {
     }
 
     @concurrent public func load(_ capabilities: [Capability]) async throws {
+        try await withUse { try await self.loadCapabilities(capabilities) }
+    }
+
+    @concurrent private func loadCapabilities(_ capabilities: [Capability]) async throws {
         let names = requiredModels(for: capabilities)
         let nonVision = names.filter { $0 != Self.visionModel }
         try await withThrowingTaskGroup(of: Void.self) { group in

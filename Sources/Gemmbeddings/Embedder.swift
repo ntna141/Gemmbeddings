@@ -51,7 +51,7 @@ public actor Embedder {
             maxPreparationMemory: Int = 512 << 20,
             maxLoadedTextModels: Int? = nil,
             maxLoadedVisionModels: Int? = nil,
-            idleUnload: Duration? = nil,
+            idleUnload: Duration? = .seconds(60),
             unloadOnMemoryPressure: Bool = true
         ) {
             self.dimensions = dimensions
@@ -109,6 +109,7 @@ public actor Embedder {
     private var audioTask: Task<(LoadedModel, AudioAssets), any Error>?
     private var rope: RopeTables?
     private var activeCalls = 0
+    private var evictWhenIdle = false
     private var idleTimer: Task<Void, Never>?
     private nonisolated let pressure: MemoryPressure?
 
@@ -125,7 +126,7 @@ public actor Embedder {
         pressure = watcher
         if let watcher {
             watcher.start { [weak self] in
-                Task { await self?.unloadForMemoryPressure() }
+                Task { await self?.memoryPressure() }
             }
         }
     }
@@ -275,7 +276,7 @@ public actor Embedder {
 
     @concurrent public func load(resources: [Resource]) async throws {
         let keys = try resources.map(key(for:))
-        try await load(keys: keys)
+        try await withUse { try await self.load(keys: keys) }
     }
 
     public func unload(resources: [Resource]) {
@@ -284,6 +285,7 @@ public actor Embedder {
     }
 
     public func unload() {
+        evictWhenIdle = false
         var keys = loadedKeys
         if visionModels.isEmpty, visionAssetsTask != nil { keys.append(.vision) }
         unload(keys: keys)
@@ -417,14 +419,21 @@ public actor Embedder {
         inputPool[name] = bucket
     }
 
-    func beginUse() {
+    func withUse(_ operation: @Sendable () async throws -> Void) async throws {
         activeCalls += 1
         syncIdleTimer()
+        defer { endUse() }
+        try await operation()
     }
 
-    func endUse() {
-        activeCalls = max(activeCalls - 1, 0)
-        syncIdleTimer()
+    private func endUse() {
+        activeCalls -= 1
+        guard activeCalls == 0 else { return }
+        if evictWhenIdle {
+            memoryPressure()
+        } else {
+            syncIdleTimer()
+        }
     }
 
     func textModel(_ name: String) async throws -> (MLModel, RopeTables) {
@@ -588,7 +597,13 @@ public actor Embedder {
         unload()
     }
 
-    private func unloadForMemoryPressure() {
+    func memoryPressure() {
+        guard configuration.unloadOnMemoryPressure else { return }
+        guard activeCalls == 0 else {
+            evictWhenIdle = true
+            return
+        }
+        evictWhenIdle = false
         guard hasLoadedResources else { return }
         log.notice("unloading models after memory pressure")
         unload()

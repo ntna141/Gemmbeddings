@@ -108,6 +108,8 @@ Outputs are L2-normalized `[Float]` vectors. `Similarity` provides `Accelerate`-
 
 ## Custom Lifecycle & Memory Control
 
+By default, Gemmbeddings unloads models after 60 idle seconds. Set `idleUnload: nil` to disable the timer. On a memory warning or critical memory pressure, Gemmbeddings unloads idle models immediately. If a load or embedding request is active, it waits for the last request to finish. Set `unloadOnMemoryPressure: false` to disable this behavior. Files stay on disk. The next request reloads the models it needs.
+
 Use `ModelStore` and `Embedder.Configuration` when your app manages setup UI, storage, compute units, or memory budgets explicitly:
 
 ```swift

@@ -199,14 +199,7 @@ extension Embedder {
 
     @concurrent func run(_ items: [Item], emit: @escaping @Sendable (Embedding) -> Void) async throws {
         guard !items.isEmpty else { return }
-        await beginUse()
-        do {
-            try await runActive(items, emit: emit)
-            await endUse()
-        } catch {
-            await endUse()
-            throw error
-        }
+        try await withUse { try await self.runActive(items, emit: emit) }
     }
 
     @concurrent private func runActive(_ items: [Item], emit: @escaping @Sendable (Embedding) -> Void) async throws {
