@@ -1,10 +1,10 @@
 # Gemmbeddings
 
+[abstractions.sh](https://abstractions.sh) · [Hugging Face](https://huggingface.co/nl1cs/gemmbeddings-text)
+
 Efficient plug-and-play on-device multimodal embeddings.
 
 A zero-dependency Swift 6 package that runs [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) through Core ML on Apple Silicon. Text, images, PDF pages, and audio are embedded into the same vector space.
-
-Converted models, sizes, accuracy, and benchmarks are hosted on Hugging Face: [nl1cs/gemmbeddings-text](https://huggingface.co/nl1cs/gemmbeddings-text).
 
 ## Requirements
 
